@@ -1,0 +1,3839 @@
+/* 黄果媒体库 · 前端（无构建依赖） */
+(() => {
+  'use strict';
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const API = '/api';
+  const QUALITY_MBPS = { hevc: 2.36, h264: 8.3, '720p': 2.2 };
+  const QUALITY_LABEL = { hevc: 'HEVC 原画', h264: 'H264 原画', '720p': '720P 压缩' };
+
+  const DEFAULT_GROUPS = [
+    { key: 'duanju', label: '短剧', icon: '▶', desc: 'AI 短剧 / 漫剧 / 原创' },
+    { key: 'film', label: '欧美影视', icon: '▷', desc: '博主 / 创作者影片，按演员订阅采集' },
+  ];
+  const DEFAULT_MODULES = [
+    { key: 'original', label: '原创', icon: '◆', group: 'duanju', desc: '黄果原创', media_type: 'tv' },
+    { key: 'duanju', label: '短剧', icon: '▶', group: 'duanju', desc: 'AI 短剧', media_type: 'tv' },
+    { key: 'manju', label: '漫剧', icon: '✦', group: 'duanju', desc: 'AI 漫剧', media_type: 'tv' },
+    { key: 'yeguo', label: '野果短剧', icon: '🍑', group: 'duanju', desc: 'yeguodj.com', media_type: 'tv' },
+    { key: 'ph_creator', label: '博主影片', icon: '▷', group: 'film', desc: '按演员订阅采集博主影片', media_type: 'movie' },
+  ];
+  // 启动时用 /api/modules 覆盖：后端注册新模块后前端无需改动。
+  let GROUPS = DEFAULT_GROUPS.slice();
+  let MODULES = DEFAULT_MODULES.slice();
+  const STATUSES = [
+    { key: 'all', label: '全部', cls: '' },
+    { key: 'none', label: '未下载', cls: 'none' },
+    { key: 'downloading', label: '下载中', cls: 'down' },
+    { key: 'partial', label: '部分下载', cls: 'partial' },
+    { key: 'done', label: '已完成', cls: 'done' },
+    { key: 'update', label: '有更新', cls: 'update' },
+    { key: 'favorite', label: '收藏', cls: 'fav' },
+    { key: 'subscribed', label: '已订阅', cls: 'sub' },
+  ];
+
+  const state = {
+    route: { name: 'hub' },
+    group: localStorage.getItem('hg_group') || 'duanju',
+    module: 'all',
+    q: '',
+    status: 'all',
+    tag: '',
+    siteTag: '',
+    scoreMin: 0,
+    year: 0,
+    actor: '',
+    actorOptions: [],
+    sort: 'updated',
+    page: 1,
+    per_page: 36,
+    items: [],
+    total: 0,
+    pages: 1,
+    selected: new Set(),
+    filteredIds: [],
+    selectMode: false,
+    tags: [],
+    excludedTags: [],
+    tagSearch: '',
+    stats: {},
+    activity: { scan: { state: 'idle' }, tasks: [], summary: {} },
+    health: {},
+    settings: {},
+    detail: null,
+    detailActiveCount: 0,
+    epSelected: new Set(),
+    tasks: [],
+    history: [],
+    subscriptions: [],
+    creators: [],
+    schedules: [],
+    duplicates: [],
+    dupSelected: new Set(),
+    scanRuns: [],
+    covers: { state: 'idle' },
+    lastCoverState: 'idle',
+    lastTranslateState: 'idle',
+    lastScanState: 'idle',
+    failureDismissed: false,
+    quality: localStorage.getItem('hg_quality') || 'hevc',
+  };
+
+  // ------------------------------------------------------------------ utils
+  function h(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  function fmtBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+    const value = n / Math.pow(1024, i);
+    return `${value >= 100 || i === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[i]}`;
+  }
+
+  function fmtDuration(seconds) {
+    const n = Number(seconds) || 0;
+    if (!n) return '';
+    return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
+  }
+
+  function pct(done, total) {
+    if (!total) return 0;
+    return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+  }
+
+  function shortTime(value) {
+    if (!value) return '';
+    const text = String(value).replace('T', ' ');
+    const match = text.match(/\d{4}-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+    return match ? `${match[1]}-${match[2]} ${match[3]}:${match[4]}` : text.slice(0, 16);
+  }
+
+  function debounce(fn, wait = 280) {
+    let timer;
+    return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), wait); };
+  }
+
+  async function api(path, options = {}) {
+    const opts = { ...options };
+    opts.headers = { ...(options.headers || {}) };
+    if (opts.body && typeof opts.body !== 'string') {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.body);
+    }
+    const response = await fetch(API + path, opts);
+    let data = null;
+    try { data = await response.json(); } catch (_) {}
+    if (!response.ok) {
+      const message = (data && (data.detail || data.message)) || `请求失败 (${response.status})`;
+      throw new Error(typeof message === 'string' ? message : JSON.stringify(message));
+    }
+    return data;
+  }
+
+  // 所有按分区隔离的请求统一带上 group，避免切换分区后看到另一边的数据。
+  function gurl(path) {
+    const sep = path.includes('?') ? '&' : '?';
+    return `${path}${sep}group=${encodeURIComponent(state.group)}`;
+  }
+
+  function toast(message, type = '') {
+    const root = $('#toasts');
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    root.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transform = 'translateY(6px)';
+      el.style.transition = '.25s';
+      setTimeout(() => el.remove(), 260);
+    }, 3600);
+  }
+
+  function coverHTML(item, extra = '') {
+    const src = item.cover || item.cover_url || '';
+    const char = h((item.title || '?').trim().charAt(0));
+    return `${src ? `<img src="${h(src)}" alt="" loading="lazy" ${extra} onerror="this.style.display='none'">` : ''}
+      <div class="ph">${char}</div>`;
+  }
+
+  function moduleLabel(key) {
+    return (MODULES.find((m) => m.key === key) || {}).label || key;
+  }
+
+  function moduleMediaType(key) {
+    const mod = MODULES.find((m) => m.key === key);
+    return mod && mod.media_type === 'movie' ? 'movie' : 'tv';
+  }
+
+  function groupMeta(key) {
+    return GROUPS.find((g) => g.key === key) || GROUPS[0];
+  }
+
+  function modulesOfGroup(key) {
+    return MODULES.filter((m) => m.group === (key || state.group));
+  }
+
+  function setGroup(key) {
+    const meta = groupMeta(key);
+    state.group = meta.key;
+    localStorage.setItem('hg_group', meta.key);
+    const allowed = new Set(modulesOfGroup(meta.key).map((m) => m.key));
+    if (state.module !== 'all' && !allowed.has(state.module)) state.module = 'all';
+    state.page = 1;
+    state.selected.clear();
+    state.filteredIds = [];
+    if ($('#module-list')) renderSidebar();
+  }
+
+  function enterGroup(key) {
+    setGroup(key);
+    updateBatchBar();
+    if (location.hash === '#/library') render();
+    else navigate('/library');
+  }
+
+  function statusLabel(key) {
+    return (STATUSES.find((s) => s.key === key) || {}).label || key;
+  }
+
+  function downloadStateText(item) {
+    if (item.download_state === 'done') return '已下载';
+    if (item.download_state === 'partial') return `已下载 ${item.done_ep}/${item.total_ep}`;
+    if (item.download_state === 'downloading') return '下载中';
+    return '未下载';
+  }
+
+  // -------------------------------------------------------------- navigation
+  function parseHash() {
+    const raw = (location.hash || '#/hub').replace(/^#/, '');
+    const parts = raw.split('/').filter(Boolean);
+    if (!parts.length) return { name: 'hub' };
+    if (parts[0] === 'hub' || parts[0] === 'home') return { name: 'hub' };
+    if (parts[0] === 'module' && parts[1]) return { name: 'module', module: parts[1] };
+    if (parts[0] === 'drama' && parts[1]) return { name: 'drama', id: Number(parts[1]) };
+    if (['library', 'updates', 'downloads', 'tags', 'settings', 'subscriptions', 'schedules', 'duplicates', 'scans', 'creators'].includes(parts[0])) return { name: parts[0] };
+    return { name: 'hub' };
+  }
+
+  function navigate(path) {
+    if (location.hash === '#' + path) return;
+    location.hash = path;
+  }
+
+  function updateDocumentTitle() {
+    const r = state.route;
+    if (r.name === 'hub') document.title = '导航 · 黄果媒体库';
+    else if (r.name === 'drama') document.title = `${state.detail ? state.detail.title : '剧集详情'} · 黄果媒体库`;
+    else if (r.name === 'downloads') document.title = '下载队列 · 黄果媒体库';
+    else if (r.name === 'subtitles') document.title = '字幕翻译 · 黄果媒体库';
+    else if (r.name === 'updates') document.title = '更新提醒 · 黄果媒体库';
+    else if (r.name === 'tags') document.title = '标签管理 · 黄果媒体库';
+    else if (r.name === 'settings') document.title = '设置 · 黄果媒体库';
+    else if (r.name === 'subscriptions') document.title = '订阅追更 · 黄果媒体库';
+    else if (r.name === 'creators') document.title = '演员订阅 · 黄果媒体库';
+    else if (r.name === 'duplicates') document.title = '重复剧 · 黄果媒体库';
+    else if (r.name === 'scans') document.title = '扫描历史 · 黄果媒体库';
+    else if (r.name === 'schedules') document.title = '定时任务 · 黄果媒体库';
+    else document.title = '黄果媒体库 · Huangguo Library';
+  }
+
+  // ------------------------------------------------------------------ chrome
+  function filterCount() {
+    let n = 0;
+    if (state.module !== 'all') n += 1;
+    if (state.status !== 'all') n += 1;
+    if (state.tag) n += 1;
+    if (state.siteTag) n += 1;
+    if (state.scoreMin) n += 1;
+    if (state.year) n += 1;
+    if (state.q) n += 1;
+    return n;
+  }
+
+  function updateHeader() {
+    const s = state.stats || {};
+    const status = s.status || {};
+    const episodesDone = s.episodes_done || 0;
+    $('#hs-total').textContent = s.total || 0;
+    $('#hs-done').textContent = episodesDone;
+    $('#hs-updates').textContent = status.update || 0;
+    $('#hs-subs').textContent = s.subscriptions || 0;
+    const updated = s.last_scraped_at ? `更新于 ${shortTime(s.last_scraped_at)}` : '等待首次采集';
+    $('#updated-at').textContent = updated;
+    const count = filterCount();
+    const badge = $('#filter-count');
+    badge.textContent = count;
+    badge.classList.toggle('hidden', !count);
+  }
+
+  function updateSidebarCounts() {
+    const s = state.stats || {};
+    const status = s.status || {};
+    const byModule = s.by_module || {};
+    if (!$('#status-list')) return;
+    STATUSES.forEach((item) => {
+      const row = $(`#status-list [data-status="${item.key}"]`);
+      if (!row) return;
+      row.classList.toggle('on', state.status === item.key);
+      const count = row.querySelector('i');
+      if (count) count.textContent = status[item.key] || 0;
+    });
+    MODULES.forEach((mod) => {
+      const row = $(`#module-list [data-module="${mod.key}"]`);
+      if (!row) return;
+      row.classList.toggle('on', state.module === mod.key);
+      const count = row.querySelector('i');
+      if (count) count.textContent = byModule[mod.key] || 0;
+    });
+    $$('#tag-list [data-tag]').forEach((row) => {
+      row.classList.toggle('on', !state.siteTag && state.tag === row.dataset.tag);
+    });
+    $$('#tag-list [data-site-tag]').forEach((row) => {
+      row.classList.toggle('on', state.siteTag === row.dataset.siteTag);
+    });
+
+    $('#nav-updates').textContent = status.update || 0;
+    const activeTasks = ((state.activity && state.activity.summary) || {}).downloading || 0;
+    const queuedTasks = ((state.activity && state.activity.summary) || {}).queued || 0;
+    $('#nav-tasks').textContent = activeTasks + queuedTasks;
+    $('#nav-subs').textContent = s.subscriptions || 0;
+    $('#nav-dups').textContent = s.duplicates || 0;
+    const creatorsCount = $('#nav-creators-count');
+    if (creatorsCount) creatorsCount.textContent = (state.creators || []).length || '';
+    $$('.snav').forEach((link) => link.classList.toggle('on', link.dataset.nav === state.route.name));
+
+    const used = s.storage_bytes || 0;
+    const free = (state.health && state.health.disk_free) || 0;
+    $('#storage-used').textContent = fmtBytes(used);
+    $('#storage-free').textContent = free ? `磁盘剩余 ${fmtBytes(free)}` : '磁盘剩余 --';
+    $('#storage-eps').textContent = `${s.episodes_done || 0} 集`;
+    const total = used + free;
+    $('#storage-fill').style.width = total > 0 ? `${Math.min(100, (used / total) * 100).toFixed(2)}%` : '0%';
+    $('#module-total').textContent = s.total || 0;
+    if ($('#group-name')) $('#group-name').textContent = groupMeta(state.group).label;
+    $('#tag-total').textContent = ((state.tags || []).length + ((s.site_tags || []).length));
+    if (state.health) {
+      const ok = state.health.ffmpeg;
+      $('#health-dot').style.background = ok ? 'var(--ok)' : 'var(--accent)';
+      $('#health-text').textContent = ok ? `v${state.health.version || '1.11.1'} · ${state.health.workers || 0} 路下载` : 'ffmpeg 未就绪';
+    }
+  }
+
+  function renderSidebar() {
+    const status = (state.stats && state.stats.status) || {};
+    $('#status-list').innerHTML = STATUSES.map((item) => `
+      <button class="sseg ${item.cls} ${state.status === item.key ? 'on' : ''}" data-action="set-status" data-status="${item.key}">
+        <span class="dot"></span><span>${item.label}</span><i>${status[item.key] || 0}</i>
+      </button>`).join('');
+
+    // 「演员订阅」只对欧美影视分区有意义
+    const creatorsNav = $('#nav-creators');
+    if (creatorsNav) creatorsNav.style.display = state.group === 'film' ? '' : 'none';
+    // 「重复剧」只对短剧分区有意义：欧美影视不同名去重，同名影片各自独立展示
+    const dupsNav = $('.snav[data-nav="duplicates"]');
+    if (dupsNav) dupsNav.style.display = state.group === 'film' ? 'none' : '';
+
+    const byModule = (state.stats && state.stats.by_module) || {};
+    const cross = (state.stats && state.stats.cross_listed) || 0;
+    const duplicates = (state.stats && state.stats.duplicates) || 0;
+    $('#module-list').innerHTML = modulesOfGroup(state.group).map((mod) => `
+      <button class="smod ${state.module === mod.key ? 'on' : ''}" data-action="set-module" data-module="${mod.key}">
+        <span class="ic">${mod.icon}</span><span>${mod.label}</span><i>${byModule[mod.key] || 0}</i>
+      </button>`).join('') + (cross ? `<div class="side-note">跨模块 ${cross} 部同时收录</div>` : '') +
+      (duplicates ? `<div class="side-note">同名合并 ${duplicates} 部</div>` : '');
+
+    renderTagList();
+    updateSidebarCounts();
+  }
+
+  function renderTagList() {
+    const wrap = $('#tag-list');
+    if (!wrap) return;
+    const keyword = state.tagSearch.trim().toLowerCase();
+    const excluded = new Set((state.excludedTags || []).map((t) => t.name));
+    const siteTags = ((state.stats && state.stats.site_tags) || [])
+      .filter((t) => !keyword || t.name.toLowerCase().includes(keyword));
+    const customTags = (state.tags || [])
+      .slice().sort((a, b) => (b.count || 0) - (a.count || 0))
+      .filter((t) => !excluded.has(t.name))
+      .filter((t) => !keyword || t.name.toLowerCase().includes(keyword));
+    if (!siteTags.length && !customTags.length) {
+      wrap.innerHTML = `<div class="tag-empty">${state.tags.length || (state.stats.site_tags || []).length ? '没有匹配的标签' : '还没有标签'}</div>`;
+      return;
+    }
+    const rows = [];
+    if (customTags.length) {
+      rows.push('<div class="tag-group">自建标签</div>');
+      rows.push(customTags.map((tag) => `
+        <button class="tag-row ${state.tag === tag.name ? 'on' : ''}" data-action="set-tag" data-tag="${h(tag.name)}">
+          <span class="tag-dot" style="background:${h(tag.color || '#8d94a6')}"></span>
+          <span class="tag-name">${h(tag.name)}</span><i>${tag.count || 0}</i>
+        </button>`).join(''));
+    }
+    if (siteTags.length) {
+      rows.push('<div class="tag-group">题材</div>');
+      rows.push(siteTags.map((tag) => `
+        <button class="tag-row ${state.siteTag === tag.name ? 'on' : ''}" data-action="set-site-tag" data-site-tag="${h(tag.name)}">
+          <span class="tag-dot" style="background:#7db6d9"></span>
+          <span class="tag-name">${h(tag.name)}</span><i>${tag.count || 0}</i>
+        </button>`).join(''));
+    }
+    wrap.innerHTML = rows.join('');
+  }
+
+  // ------------------------------------------------------------------- data
+  async function loadModules() {
+    try {
+      const res = await api('/modules');
+      if (res.groups && res.groups.length) GROUPS = res.groups;
+      if (res.modules && res.modules.length) MODULES = res.modules;
+    } catch (_) {}
+  }
+
+  async function loadStats() {
+    try { state.stats = await api(gurl('/stats')); } catch (_) {}
+    updateHeader();
+    if ($('#status-list') && !$('#status-list').children.length) renderSidebar();
+    else renderTagList();
+    updateSidebarCounts();
+  }
+
+  async function loadTags() {
+    try {
+      const res = await api(gurl('/tags'));
+      state.tags = res.tags || [];
+      state.excludedTags = res.excluded || [];
+    } catch (_) {}
+    renderTagList();
+    updateSidebarCounts();
+  }
+
+  async function loadHealth() {
+    try { state.health = await api(gurl('/health')); } catch (_) {}
+    updateSidebarCounts();
+  }
+
+  async function refreshActivity() {
+    try {
+      const data = await api(gurl('/activity'));
+      state.activity = data;
+      state.stats = data.stats || state.stats;
+      updateHeader();
+      updateSidebarCounts();
+      updateScanBanner(data.scan);
+      updateCoverBanner(data.covers);
+      updateTranslateBanner(data.translate);
+      updateFailureBanner(data.summary);
+      if (state.route.name === 'downloads') updateTaskRows(data.tasks || []);
+      if (state.route.name === 'drama' && state.detail) {
+        const activeForDetail = (data.tasks || []).filter((t) => Number(t.drama_id) === Number(state.detail.id));
+        activeForDetail.forEach((task) => updateEpisodeTile(task.ep, task.state));
+        if (state.detailActiveCount > 0 && activeForDetail.length === 0) {
+          loadDetail(state.detail.id);
+        }
+        state.detailActiveCount = activeForDetail.length;
+      }
+    } catch (_) {}
+  }
+
+  function updateCoverBanner(covers) {
+    const banner = $('#cover-banner');
+    if (!banner) return;
+    if (!covers || covers.state !== 'running') {
+      banner.classList.add('hidden');
+      if (state.lastCoverState === 'running' && covers && covers.state !== 'running') {
+        toast(covers.message || '封面补全完成', covers.state === 'error' ? 'err' : 'ok');
+        if (state.route.name === 'drama' && state.detail) loadDetail(state.detail.id);
+      }
+      state.lastCoverState = covers ? covers.state : 'idle';
+      return;
+    }
+    state.lastCoverState = 'running';
+    banner.classList.remove('hidden');
+    $('#cover-message').textContent = covers.message || '正在处理…';
+    const total = Number(covers.total) || 0;
+    const done = Number(covers.done) || 0;
+    $('#cover-counter').textContent = total ? `${done} / ${total} 集` : '';
+    $('#cover-fill').style.width = total ? `${Math.min(100, (done / total) * 100).toFixed(1)}%` : '3%';
+  }
+
+  // 批量翻译进度条：任务跑起来时显示 done/total，失败时留在屏幕上给「重试失败项」
+  function updateTranslateBanner(job) {
+    const banner = $('#translate-banner');
+    if (!banner) return;
+    const retry = $('#translate-retry');
+    const dismiss = $('#translate-dismiss');
+    const running = job && job.state === 'running';
+    if (!running) {
+      // retry_ids = 真正失败的 + 提前停止时没轮到的，重试一次都覆盖上
+      const failedIds = ((job && (job.retry_ids || job.failed_ids)) || []).map(Number).filter(Boolean);
+      if (failedIds.length) {
+        // 有失败项：保留横幅，提示原因并允许只重试这些
+        banner.classList.remove('hidden');
+        $('#translate-message').textContent = job.message || `失败 ${failedIds.length} 个`;
+        $('#translate-counter').textContent = `${failedIds.length} 个待重试`;
+        $('#translate-fill').style.width = '100%';
+        if (retry) {
+          retry.classList.remove('hidden');
+          retry.textContent = `重试待译 ${failedIds.length} 个`;
+          retry.disabled = false;
+          retry.onclick = async () => {
+            retry.disabled = true;
+            try {
+              const res = await api(gurl('/translate'), { method: 'POST', body: { ids: failedIds, group: state.group } });
+              toast(res.message || '重试已开始', 'ok');
+              state.lastTranslateState = 'running';
+              watchTranslateJob();
+            } catch (err) {
+              toast(err.message, 'err');
+              retry.disabled = false;
+            }
+          };
+        }
+        if (dismiss) {
+          dismiss.classList.remove('hidden');
+          dismiss.onclick = () => banner.classList.add('hidden');
+        }
+        if (state.lastTranslateState === 'running' && job) {
+          toast(job.message || '翻译完成', 'err');
+          if (state.route.name === 'creators') renderCreatorsView();
+          if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
+        }
+        state.lastTranslateState = job ? job.state : 'idle';
+        return;
+      }
+      banner.classList.add('hidden');
+      if (retry) retry.classList.add('hidden');
+      if (dismiss) dismiss.classList.add('hidden');
+      if (state.lastTranslateState === 'running' && job) {
+        toast(job.message || '翻译完成', job.state === 'error' ? 'err' : 'ok');
+        if (state.route.name === 'creators') renderCreatorsView();
+        if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
+      }
+      state.lastTranslateState = job ? job.state : 'idle';
+      return;
+    }
+    state.lastTranslateState = 'running';
+    banner.classList.remove('hidden');
+    if (retry) retry.classList.add('hidden');
+    if (dismiss) dismiss.classList.add('hidden');
+    $('#translate-message').textContent = job.message || '正在翻译…';
+    const total = Number(job.total) || 0;
+    const done = Number(job.done) || 0;
+    $('#translate-counter').textContent = total ? `${done} / ${total}` : '';
+    $('#translate-fill').style.width = total ? `${Math.min(100, (done / total) * 100).toFixed(1)}%` : '3%';
+  }
+
+  function updateFailureBanner(summary) {
+    const banner = $('#failure-banner');
+    if (!banner) return;
+    const failed = Number(summary && summary.failed) || 0;
+    const hide = !failed || state.failureDismissed || state.route.name === 'downloads';
+    banner.classList.toggle('hidden', hide);
+    if (failed) $('#failure-count').textContent = failed;
+  }
+
+  function updateScanBanner(scan) {
+    const banner = $('#scan-banner');
+    if (!scan || scan.state !== 'running') {
+      banner.classList.add('hidden');
+      if (state.lastScanState === 'running' && scan && scan.state !== 'running') {
+        const msg = scan.state === 'done' ? '采集完成' : scan.state === 'error' ? '采集异常' : '采集已停止';
+        toast(`${msg}：${scan.message || ''}`, scan.state === 'error' ? 'err' : 'ok');
+        loadStats().then(() => {
+          if (['library', 'module', 'updates', 'subscriptions', 'schedules', 'creators'].includes(state.route.name)) render({ keepScroll: true });
+        });
+      }
+      state.lastScanState = scan ? scan.state : 'idle';
+      return;
+    }
+    state.lastScanState = 'running';
+    banner.classList.remove('hidden');
+    $('#scan-title').textContent = scan.module_label ? `正在采集「${scan.module_label}」` : '正在采集';
+    $('#scan-message').textContent = scan.message || '准备中…';
+    const detailTotal = scan.detail_total || 0;
+    const detailDone = scan.detail_done || 0;
+    if (detailTotal) {
+      $('#scan-counter').textContent = `${detailDone} / ${detailTotal} 部`;
+      $('#scan-fill').style.width = `${Math.min(100, (detailDone / detailTotal) * 100).toFixed(1)}%`;
+    } else {
+      const pages = scan.pages || 0;
+      const done = scan.done_pages || 0;
+      $('#scan-counter').textContent = pages ? `${done} / ${pages} 页` : '';
+      $('#scan-fill').style.width = pages ? `${Math.min(100, (done / pages) * 100).toFixed(1)}%` : '3%';
+    }
+  }
+
+  // --------------------------------------------------------------------- hub
+  async function renderHubView() {
+    let stats = state.stats || {};
+    try { stats = await api('/stats'); state.stats = stats; } catch (_) {}
+    const byGroup = stats.by_group || {};
+    const byModule = stats.by_module || {};
+    const cards = GROUPS.map((g) => {
+      const mods = modulesOfGroup(g.key);
+      const total = byGroup[g.key] || 0;
+      const isCurrent = state.group === g.key;
+      const modChips = mods.length
+        ? mods.map((m) => `<span class="hub-mod">${h(m.icon || '▶')} ${h(m.label)} <i>${byModule[m.key] || 0}</i></span>`).join('')
+        : '<span class="hub-mod muted">尚未接入模块</span>';
+      return `<div class="hub-card ${isCurrent ? 'is-current' : ''} ${total ? '' : 'is-empty'}">
+        <div class="hub-glyph">${h(g.icon || '▶')}</div>
+        <div class="hub-body">
+          <h2>${h(g.label)}<span class="hub-badge">${total} 部</span></h2>
+          <p>${h(g.desc || '')}</p>
+          <div class="hub-mods">${modChips}</div>
+          <div class="hub-meta">${stats.last_scraped_at ? `最近采集 ${shortTime(stats.last_scraped_at)}` : '尚未采集'}</div>
+        </div>
+        <div class="hub-acts"><button class="btn ${isCurrent ? '' : 'pri'}" data-action="enter-group" data-group="${h(g.key)}">${isCurrent ? '当前分区' : '进入'}</button></div>
+      </div>`;
+    }).join('');
+    $('#view').innerHTML = `<div class="hub">
+      <div class="hub-head">
+        <h1>黄果媒体库</h1>
+        <p>按分区管理不同类型的站点内容：短剧（黄果 / 野果）与欧美影视（演员订阅）。媒体库、设置与下载目录按分区互相独立。</p>
+      </div>
+      <div class="hub-grid">${cards}</div>
+      <div class="hub-foot">
+        <a class="btn sm" href="#/settings">分区设置</a>
+        <a class="btn sm ghost" href="#/library">直接进媒体库</a>
+        <span class="hub-hint">切换分区可随时点侧栏左下角的「切换分区」。</span>
+      </div>
+    </div>`;
+  }
+
+  // ----------------------------------------------------------------- library
+  async function loadLibrary() {
+    const token = ++renderToken;
+    const view = $('#view');
+    view.innerHTML = `<div class="toolbar"><div class="skeleton" style="width:90px;height:20px"></div><div class="skeleton" style="width:110px;height:32px"></div><div class="skeleton" style="width:520px;height:32px"></div></div>
+      <div class="grid">${Array.from({ length: 12 }).map(() => '<div class="card"><div class="skeleton sk-cover"></div><div style="padding:10px"><div class="skeleton sk-line"></div><div class="skeleton sk-line" style="width:60%"></div></div></div>').join('')}</div>`;
+    const params = new URLSearchParams({
+      module: state.module,
+      q: state.q,
+      status: state.status,
+      tag: state.tag,
+      site_tag: state.siteTag,
+      sort: state.sort,
+      page: String(state.page),
+      per_page: String(state.per_page),
+      score_min: String(state.scoreMin || 0),
+      year: String(state.year || 0),
+      creator: state.actor,
+    });
+    try {
+      const [data, actors] = await Promise.all([
+        api(gurl('/dramas?' + params.toString())),
+        api(gurl(`/actor-options?group=${encodeURIComponent(state.group || '')}`)).catch(() => ({ items: [] })),
+      ]);
+      state.actorOptions = actors.items || [];
+      if (token !== renderToken) return;
+      state.items = data.items || [];
+      state.total = data.total || 0;
+      state.pages = data.pages || 1;
+      state.page = data.page || 1;
+      renderLibraryView();
+    } catch (err) {
+      if (token === renderToken) view.innerHTML = emptyHTML('加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function renderLibraryView() {
+    const view = $('#view');
+    const totalInLibrary = Number((state.stats || {}).total) || 0;
+    const empty = totalInLibrary > 0
+      ? emptyHTML('没有符合条件的剧集', '试试清空搜索或筛选条件。', '清除筛选', 'clear-all')
+      : onboardingHTML();
+    // 电影模块（欧美影视）：横版卡片网格，列更宽
+    const movieGrid = state.items.length > 0
+      && state.items.every((item) => moduleMediaType(item.module) === 'movie');
+    view.innerHTML = `${totalInLibrary > 0 ? toolbarHTML() + activeFiltersHTML() : ''}
+      ${state.items.length ? `<div class="grid ${state.selectMode ? 'selecting' : ''} ${movieGrid ? 'movie' : ''}">${state.items.map(cardHTML).join('')}</div>` : empty}
+      ${state.items.length ? pagerHTML() : ''}`;
+    syncSelectionDOM();
+  }
+
+  function onboardingHTML() {
+    if (state.group === 'film') {
+      return `<div class="onboarding">
+        <div class="onb-glyph">▷</div>
+        <h3>接入欧美影视</h3>
+        <p>三步开始采集博主影片：</p>
+        <ol>
+          <li><b>填写站点地址</b>：设置 → 欧美影视站点，填站点根地址并测试连通。</li>
+          <li><b>添加演员订阅</b>：粘贴博主页地址，自动抓取博主头像与名称。</li>
+          <li><b>采集</b>：演员订阅里点「立即采集」，新影片自动下载并刮削为 Emby 电影。</li>
+        </ol>
+        <div class="onb-actions">
+          <a class="btn pri" href="#/settings">填写站点地址</a>
+          <button class="btn" data-action="creator-add">＋ 添加博主</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="onboarding">
+      <div class="onb-glyph">▦</div>
+      <h3>先把媒体库扫进来</h3>
+      <p>第一次使用按这三步走，后面基本不用管。</p>
+      <ol>
+        <li><b>扫描站点</b>：选择原创 / 短剧 / 漫剧，第一次建议全量。</li>
+        <li><b>设置下载目录</b>：填 NAS 路径，或点“浏览”选择文件夹。</li>
+        <li><b>订阅 + 定时</b>：定时扫库，发现新集自动下载。</li>
+      </ol>
+      <div class="onb-actions">
+        <button class="btn pri" data-action="open-scan">开始采集</button>
+        <a class="btn" href="#/settings">设置下载目录</a>
+        <a class="btn" href="#/schedules">创建定时任务</a>
+      </div>
+    </div>`;
+  }
+
+  function pageAllSelected() {
+    return state.items.length > 0 && state.items.every((item) => state.selected.has(item.id));
+  }
+
+  function actorSelectHTML() {
+    const options = state.actorOptions || [];
+    if (!options.length && !state.actor) return '';
+    const current = state.actor;
+    const label = current
+      ? (options.find((o) => o.value === current) || {}).label || current.split(':').slice(1).join(':')
+      : '全部演员';
+    return `<select class="select" id="actor-filter" title="按演员筛选">
+      <option value="" ${current ? '' : 'selected'}>全部演员</option>
+      ${options.map((o) => `<option value="${h(o.value)}" ${current === o.value ? 'selected' : ''}>${h(o.label)}${Number(o.count) ? ` (${o.count})` : ''}</option>`).join('')}
+      ${current && !options.some((o) => o.value === current) ? `<option value="${h(current)}" selected>${h(label)}</option>` : ''}
+    </select>`;
+  }
+
+  function toolbarHTML() {
+    const s = state.stats || {};
+    const done = s.episodes_done || 0;
+    const total = s.episodes_total || 0;
+    const progress = pct(done, total);
+    const sorts = [
+      ['updated', '最近更新'], ['added', '最近入库'], ['score', '评分最高'],
+      ['episodes', '集数最多'], ['progress', '完成度'], ['title', '标题'],
+    ];
+    return `<div class="toolbar">
+      <div class="count">当前 <b>${state.total}</b> 条</div>
+      <button class="btn sm mobile-filter" data-action="open-filter">筛选</button>
+      <select class="select" id="sort-filter">
+        ${sorts.map(([key, label]) => `<option value="${key}" ${state.sort === key ? 'selected' : ''}>${label}</option>`).join('')}
+      </select>
+      ${actorSelectHTML()}
+      <button class="toggle ${state.status === 'none' ? 'on' : ''}" data-action="toggle-unwatched"><span class="sw"></span>只看未下载</button>
+      <button class="toggle ${pageAllSelected() ? 'on' : ''}" data-action="select-page"><span class="sw"></span>全选当前</button>
+      <button class="btn sm ${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? 'on' : ''}" data-action="select-filtered">${state.filteredIds.length && state.filteredIds.every((id) => state.selected.has(id)) ? '已全选筛选结果' : '全选筛选结果'}</button>
+      <div class="progress"><span>已下载 <b>${done}</b> / ${total} 集</span><div class="pbar"><i style="width:${progress}%"></i></div></div>
+    </div>`;
+  }
+
+  function activeFiltersHTML() {
+    const chips = [];
+    if (state.module !== 'all') chips.push(['module', `模块：${moduleLabel(state.module)}`]);
+    if (state.status !== 'all') chips.push(['status', `状态：${statusLabel(state.status)}`]);
+    if (state.tag) chips.push(['tag', `标签：${state.tag}`]);
+    if (state.siteTag) chips.push(['siteTag', `题材：${state.siteTag}`]);
+    if (state.scoreMin) chips.push(['score', `评分 ≥ ${state.scoreMin.toFixed(1)}`]);
+    if (state.year) chips.push(['year', `年份：${state.year}`]);
+    if (state.actor) {
+      const opt = (state.actorOptions || []).find((o) => o.value === state.actor);
+      const name = (opt && opt.label) || state.actor.split(':').slice(1).join(':');
+      chips.push(['actor', `演员：${name}`]);
+    }
+    if (state.q) chips.push(['q', `搜索：${state.q}`]);
+    if (!chips.length) return '';
+    return `<div class="activefilters">
+      ${chips.map(([kind, label]) => `<span class="fchip"><b>${h(label)}</b><span class="x" data-action="clear-filter" data-kind="${kind}" title="移除">×</span></span>`).join('')}
+      <button class="fclear" data-action="clear-all">清除全部</button>
+    </div>`;
+  }
+
+  function cardHTML(item) {
+    const selected = state.selected.has(item.id);
+    const total = item.total_ep || 0;
+    const done = item.done_ep || 0;
+    const progress = pct(done, total);
+    const siteTags = (item.tags_site || []).slice(0, 2);
+    const custom = (item.tags || []).filter((t) => t.kind !== 'system').slice(0, 1);
+    const chips = siteTags.map((t) => `<span class="chip tag">${h(t)}</span>`).join('') +
+      custom.map((t) => `<span class="chip custom">${h(t.name)}</span>`).join('');
+    const stateCls = item.download_state === 'done' ? 'ok' : item.download_state === 'partial' ? 'warn' : item.has_update ? 'accent' : '';
+    const date = item.premiered || (item.year ? String(item.year) : '');
+    const scope = item.has_update ? 'new' : 'all';
+    const complete = total > 0 && done >= total;
+    const moduleText = ((item.module_labels && item.module_labels.length) ? item.module_labels : [item.module_label || moduleLabel(item.module)]).join(' · ');
+    const isMovie = moduleMediaType(item.module) === 'movie';
+    const dlLabel = item.has_update ? '补下更新' : complete ? '已下载' : done > 0 ? '继续下载' : (isMovie ? '下载影片' : '下载整部');
+    // 电影卡片：模块/集数角标移到封面下方（不遮住横版封面）
+    const badges = isMovie
+      ? `<div class="card-badges"><span class="cbadge module ${item.module}">${h(moduleText)}</span><span class="cbadge ep">${total ? `全 ${total} 集` : '待同步'}</span></div>`
+      : '';
+    const coverBadges = isMovie ? '' : `
+        <div class="cover-bottom">
+          <span class="cbadge module ${item.module}">${h(moduleText)}</span>
+          <span class="cbadge ep">${total ? `全 ${total} 集` : '待同步'}</span>
+        </div>`;
+    return `<article class="card ${isMovie ? 'movie' : ''} ${selected ? 'sel' : ''}" data-id="${item.id}">
+      <div class="cover">
+        ${coverHTML(item)}
+        <div class="cover-top">
+          <span class="code">#${h(item.raw_site_id || item.site_id)}</span>
+          ${item.score ? `<span class="score">${Number(item.score).toFixed(1)}<span>分</span></span>` : ''}
+        </div>
+        <div class="check" data-action="toggle-select" data-id="${item.id}"></div>
+        ${item.has_update ? '<span class="update-ribbon">有更新</span>' : ''}
+        ${coverBadges}
+      </div>
+      <div class="body">
+        ${badges}
+        <h3 class="title" title="${h(item.title)}">${h(item.title)}</h3>
+        <div class="meta">
+          ${date ? `<span>${h(date)}</span>` : ''}
+          ${item.views ? `<span>${h(item.views)} 播放</span>` : ''}
+          ${isMovie && item.duration_text ? `<span>${h(item.duration_text)}</span>` : ''}
+          <span class="${stateCls}">${h(downloadStateText(item))}</span>
+        </div>
+        <div class="chips">${chips}</div>
+        <div class="card-progress ${total && done >= total ? 'done' : ''}">
+          <div class="bar"><i style="width:${progress}%"></i></div><span>${done}/${total || '?'} 集</span>
+        </div>
+        <div class="acts">
+          <button class="dl ${item.has_update && !complete ? 'update' : ''}" data-action="${complete ? 'quick-redownload' : 'quick-download'}" data-id="${item.id}" data-scope="${complete ? 'all' : scope}" title="${complete ? '重新下载并覆盖已有文件' : ''}">${complete ? '重新下载' : dlLabel}</button>
+          <button class="icon" data-action="open-detail" data-id="${item.id}" title="详情">ⓘ</button>
+          <button class="icon sub ${item.subscribed ? 'on' : ''}" data-action="toggle-subscription" data-id="${item.id}" title="${item.subscribed ? '取消订阅' : '订阅追更'}">◉</button>
+          <button class="icon" data-action="quick-watch" data-id="${item.id}" title="观看">▶</button>
+          <button class="icon fav ${item.favorite ? 'on' : ''}" data-action="toggle-fav" data-id="${item.id}" title="收藏">★</button>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function pagerHTML() {
+    const { page, pages, total } = state;
+    const nums = [];
+    for (let i = Math.max(1, page - 2); i <= Math.min(pages, page + 2); i++) nums.push(i);
+    const btn = (p, label, disabled = false, active = false) =>
+      `<button data-action="page" data-page="${p}" ${disabled ? 'disabled' : ''} class="${active ? 'active' : ''}">${label}</button>`;
+    return `<div class="pager">
+      ${btn(1, '«', page <= 1)}${btn(page - 1, '‹', page <= 1)}
+      ${nums.map((n) => btn(n, n, false, n === page)).join('')}
+      ${btn(page + 1, '›', page >= pages)}${btn(pages, '»', page >= pages)}
+      <span class="info">共 ${total} 部 · ${pages} 页</span>
+    </div>`;
+  }
+
+  function emptyHTML(title, desc, actionLabel, action) {
+    return `<div class="empty"><div class="glyph">▦</div><h3>${h(title)}</h3><p>${h(desc || '')}</p>
+      ${actionLabel ? `<button class="btn" data-action="${action}">${h(actionLabel)}</button>` : ''}</div>`;
+  }
+
+  // ---------------------------------------------------------------- selection
+  function updateBatchBar() {
+    const bar = $('#batchbar');
+    if (!state.selected.size) {
+      bar.classList.remove('show');
+      bar.innerHTML = '';
+      return;
+    }
+    const selectedItems = (state.items || []).filter((item) => state.selected.has(item.id));
+    const allSubscribed = selectedItems.length > 0 && selectedItems.every((item) => item.subscribed);
+    const allFavorite = selectedItems.length > 0 && selectedItems.every((item) => item.favorite);
+    const hasUpdates = selectedItems.some((item) => item.has_update);
+    bar.innerHTML = `<span class="n">已选 <b>${state.selected.size}</b> 项</span><span class="divider"></span>
+      <button class="btn sm pri" data-action="batch-download">下载整部</button>
+      <button class="btn sm" data-action="batch-download-new">只下更新</button>
+      <button class="btn sm" data-action="batch-redownload">重下整部</button>
+      <button class="btn sm ${allSubscribed ? 'sub-on' : ''}" data-action="batch-subscribe" data-mode="${allSubscribed ? 'unsubscribe' : 'subscribe'}">${allSubscribed ? '取消订阅' : '批量订阅'}</button>
+      <button class="btn sm" data-action="batch-tag">加标签</button>
+      <button class="btn sm" data-action="batch-scan">同步详情</button>
+      <button class="btn sm" data-action="batch-covers">补集封面</button>
+      <button class="btn sm" data-action="batch-fav" data-value="${allFavorite ? 0 : 1}">${allFavorite ? '取消收藏' : '收藏'}</button>
+      ${hasUpdates ? '<button class="btn sm ghost" data-action="batch-clear-update">忽略更新</button>' : ''}
+      <button class="btn sm ghost" data-action="batch-clear">取消选择</button>`;
+    bar.classList.add('show');
+  }
+
+  function syncSelectionDOM() {
+    $$('.card[data-id]').forEach((card) => {
+      card.classList.toggle('sel', state.selected.has(Number(card.dataset.id)));
+    });
+    const toggle = $('[data-action="select-page"]');
+    if (toggle) toggle.classList.toggle('on', pageAllSelected());
+    updateBatchBar();
+  }
+
+  function toggleSelect(id) {
+    if (state.selected.has(id)) state.selected.delete(id);
+    else state.selected.add(id);
+    syncSelectionDOM();
+  }
+
+  function selectPage() {
+    if (pageAllSelected()) state.items.forEach((item) => state.selected.delete(item.id));
+    else state.items.forEach((item) => state.selected.add(item.id));
+    syncSelectionDOM();
+  }
+
+  async function selectFiltered() {
+    const allSelected = state.filteredIds.length > 0 && state.filteredIds.every((id) => state.selected.has(id));
+    if (allSelected) {
+      state.filteredIds.forEach((id) => state.selected.delete(id));
+      state.filteredIds = [];
+      syncSelectionDOM();
+      return;
+    }
+    const params = new URLSearchParams({
+      module: state.module, q: state.q, status: state.status, tag: state.tag,
+      site_tag: state.siteTag, sort: state.sort,
+      score_min: String(state.scoreMin || 0), year: String(state.year || 0),
+    });
+    try {
+      const res = await api(gurl('/drama-ids?' + params.toString()));
+      const ids = (res.ids || []).map(Number);
+      if (!ids.length) { toast('当前筛选没有剧集', 'err'); return; }
+      if (ids.length > 200 && !confirm(`当前筛选共 ${ids.length} 部，确定全部选中？后续批量操作会作用于全部。`)) return;
+      state.filteredIds = ids;
+      state.selected = new Set(ids);
+      syncSelectionDOM();
+      toast(`已选中筛选结果 ${ids.length} 部`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  // ------------------------------------------------------------------- detail
+  async function loadDetail(id) {
+    const token = ++renderToken;
+    state.detail = null;
+    state.detailActiveCount = 0;
+    state.epSelected = new Set();
+    $('#view').innerHTML = '<div class="skeleton" style="height:340px;border-radius:14px"></div>';
+    try {
+      const res = await api(`/dramas/${id}`);
+      if (token !== renderToken) return;
+      state.detail = res.drama;
+      renderDetailView();
+      updateDocumentTitle();
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('打不开剧集', err.message, '返回媒体库', 'go-library');
+    }
+  }
+
+  function renderDetailView() {
+    const d = state.detail;
+    if (!d) return;
+    const total = d.total_ep || 0;
+    const done = d.done_ep || 0;
+    const missing = Math.max(0, total - done);
+    const customTags = (d.tags || []).filter((t) => t.kind !== 'system');
+    const siteTags = d.tags_site || [];
+    const year = d.year || (d.premiered ? String(d.premiered).slice(0, 4) : '');
+    const episodes = d.episodes || [];
+    const queuedCount = episodes.filter((e) => e.state === 'queued').length;
+    const downloadingCount = episodes.filter((e) => e.state === 'downloading').length;
+    const failedCount = episodes.filter((e) => e.state === 'failed').length;
+    const doneBytes = episodes.filter((e) => e.state === 'done').reduce((sum, e) => sum + (Number(e.file_size) || 0), 0);
+    const progressPct = pct(done, total);
+    const estimate = d.estimate || {};
+    const complete = total > 0 && done >= total;
+    const moduleText = ((d.module_labels && d.module_labels.length) ? d.module_labels : [d.module_label || moduleLabel(d.module)]).join(' · ');
+    $('#view').innerHTML = `
+      <a class="detail-back" href="#/${state.module === 'all' ? 'library' : 'module/' + state.module}">← 返回列表</a>
+      ${d.is_duplicate && d.duplicate_preferred ? `<div class="merge-banner">同名剧已保留集数更多的版本：
+        <a href="#/drama/${d.duplicate_preferred.id}">${h(d.duplicate_preferred.title)}（${d.duplicate_preferred.total_ep} 集）</a>
+        ，当前条目已从媒体库隐藏，文件不会删除。</div>` : ''}
+      ${d.tag_excluded ? '<div class="merge-banner">该剧含有已排除的标签，已从媒体库/更新/订阅中隐藏；在「标签管理」里恢复标签后会重新显示。</div>' : ''}
+      <div class="detail-hero ${moduleMediaType(d.module) === 'movie' ? 'detail-hero-movie' : ''}">
+        <div class="detail-cover ${moduleMediaType(d.module) === 'movie' ? 'movie' : ''}">
+          ${coverHTML(d)}
+          <span class="cbadge module ${d.module}">${h(moduleText)}</span>
+          ${d.score ? `<div class="score">${Number(d.score).toFixed(1)}<span>分</span></div>` : ''}
+        </div>
+        <div class="detail-info">
+          <div class="detail-kicker">
+            <span class="pill">${h(d.status_text || (total ? `更新至 ${total} 集` : '待同步'))}</span>
+            ${moduleMediaType(d.module) === 'movie' ? '<span class="pill">电影</span>' : ''}
+            ${d.premiered ? `<span class="pill">上线 ${h(d.premiered)}</span>` : ''}
+            <span class="pill ${done >= total && total ? 'ok' : ''}">已下载 ${done} / ${total || '?'}</span>
+            ${d.has_update ? '<span class="pill warn">有更新</span>' : ''}
+            ${d.subscribed ? '<span class="pill sub">已订阅</span>' : ''}
+          </div>
+          <div class="detail-title-row">
+            <h1 class="detail-title">${h(d.title)}</h1>
+            <button class="detail-fav ${d.favorite ? 'on' : ''}" data-action="detail-fav" title="${d.favorite ? '取消收藏' : '收藏'}">★</button>
+          </div>
+          ${d.title_translated && d.title_original ? `<div class="detail-orig">原文：${h(d.title_original)} <button class="linkbtn" data-action="translate-drama">重新翻译</button></div>` : `<div class="detail-orig"><button class="linkbtn" data-action="translate-drama">翻译标题</button></div>`}
+          <div class="detail-meta-line">
+            <span>评分 <b>${d.score ? Number(d.score).toFixed(1) : '—'}</b></span>
+            <span>播放 <b>${h(d.views || '—')}</b></span>
+            <span>单集 <b>${h(d.duration_text || '—')}</b></span>
+            <span>年份 <b>${year || '—'}</b></span>
+            <span>出品 <b>${h(d.author || (d.source === 'yeguo' ? '野果短剧' : d.source === 'ph' ? (d.creator_key || d.author || '博主') : '黄果短剧'))}</b></span>
+          </div>
+          <div class="detail-tags">
+            ${siteTags.map((t) => `<span class="chip tag">${h(t)}</span>`).join('')}
+            ${customTags.map((t) => `<span class="chip custom">${h(t.name)}<span class="x" data-action="detail-tag-remove" data-name="${h(t.name)}">×</span></span>`).join('')}
+            <span class="chip add" data-action="detail-tag-add">＋ 标签</span>
+          </div>
+          ${(d.actors || []).length ? `<div class="detail-actors">${(d.actors || []).map((a) => {
+            const file = String(a.thumb || '').replace(/\\/g, '/').split('/').pop();
+            const avatar = file ? `/avatars/${encodeURIComponent(file)}` : '';
+            return `<div class="actor-chip" data-action="filter-actor" data-actor="${h(a.name)}" title="筛选这位演员的影片">
+              ${avatar ? `<img src="${h(avatar)}" alt="" loading="lazy" onerror="this.style.display='none'">` : '<span class="actor-fallback">☺</span>'}
+              <div class="actor-text"><b>${h(a.name)}</b>${a.role ? `<small>${h(a.role)}</small>` : ''}</div>
+            </div>`;
+          }).join('')}</div>` : ''}
+          <div class="detail-plot clamped" id="detail-plot">${h(d.description || (moduleMediaType(d.module) === 'movie' ? d.title : '') || '暂无简介')}</div>
+          <button class="detail-plot-toggle" data-action="detail-plot">展开简介</button>
+          <div class="detail-actions">
+            <button class="btn pri" data-action="${complete ? 'detail-redownload' : 'detail-download-all'}">${complete ? '重新下载整部' : (done > 0 ? `继续下载 · 缺 ${missing} 集` : `下载全集${total ? ` · ${total} 集` : ''}`)}</button>
+            <button class="btn" data-action="detail-download-new" ${missing ? '' : 'disabled'}>下载新增${missing ? ` · ${missing} 集` : ''}</button>
+            <button class="btn ghost" data-action="detail-redownload-selected">重下选中</button>
+            <button class="btn" data-action="detail-watch">▶ 观看</button>
+            <button class="btn ${d.subscribed ? 'sub-on' : ''}" data-action="detail-subscribe">${d.subscribed ? '◉ 已订阅' : '◉ 订阅追更'}</button>
+            <button class="btn" data-action="detail-scan">同步详情</button>
+            <button class="btn ghost" data-action="detail-nfo">生成 NFO</button>
+            <button class="btn ghost" data-action="detail-covers">补集封面</button>
+            <button class="btn ghost" data-action="detail-subtitle">生成中文字幕</button>
+            <button class="btn ghost" data-action="detail-folder">打开目录</button>
+          </div>
+          <div class="detail-kv">
+            <div><span>总集数</span><b>${total || '—'}</b></div>
+            <div><span>已下载</span><b>${done}</b></div>
+            <div><span>年份</span><b>${year || '—'}</b></div>
+            <div><span>存储位置</span><b class="path" title="${h(d.folder)}">${h(d.folder)}</b></div>
+          </div>
+        </div>
+        <div class="detail-side">
+          <div class="side-card">
+            <div class="sc-label">下载进度</div>
+            <div class="sc-big">${progressPct}<span>%</span></div>
+            <div class="sc-bar"><i style="width:${progressPct}%"></i></div>
+            <div class="sc-sub">${done} / ${total || '?'} 集 · 已用 ${fmtBytes(doneBytes)}</div>
+          </div>
+          <div class="side-card">
+            <div class="sc-label">体积估算</div>
+            <div class="est-row"><span>HEVC 原画</span><b>${fmtBytes(estimate.hevc || 0)}</b></div>
+            <div class="est-row"><span>H264 原画</span><b>${fmtBytes(estimate.h264 || 0)}</b></div>
+            <div class="est-row"><span>720P 压缩</span><b>${fmtBytes(estimate['720p'] || 0)}</b></div>
+          </div>
+          <div class="side-card">
+            <div class="sc-label">媒体刮削</div>
+            <div class="est-row"><span>NFO</span><b>自动写入</b></div>
+            <div class="est-row"><span>结构</span><b>${moduleMediaType(d.module) === 'movie' ? '电影' : '电视剧'}</b></div>
+            <div class="sc-sub">Emby / Jellyfin 可直接识别</div>
+            <button class="btn sm" data-action="detail-nfo" style="margin-top:9px">刷新 NFO</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ep-panel">
+        <div class="ep-head">
+          <h2>${moduleMediaType(d.module) === 'movie' ? '正片' : '分集'} <small>${episodes.length} 集 · 已下载 ${done} 集 · 待下载 ${missing} 集${queuedCount ? ` · 排队 ${queuedCount}` : ''}${downloadingCount ? ` · 下载中 ${downloadingCount}` : ''}${failedCount ? ` · 失败 ${failedCount}` : ''}</small></h2>
+          <div class="spacer"></div>
+          <div class="ep-actions">
+            <select class="select" id="detail-quality">
+              <option value="hevc" ${state.quality === 'hevc' ? 'selected' : ''}>HEVC 原画</option>
+              <option value="h264" ${state.quality === 'h264' ? 'selected' : ''}>H264 原画</option>
+              <option value="720p" ${state.quality === '720p' ? 'selected' : ''}>720P 压缩</option>
+            </select>
+            <button class="btn sm" data-action="ep-select-missing">全选未下载</button>
+            <button class="btn sm" data-action="ep-select-all">全选</button>
+            <button class="btn sm" data-action="ep-clear">清空</button>
+            <button class="btn sm pri" data-action="detail-download-selected">下载选中 <span id="ep-selected-count">0</span></button>
+          </div>
+        </div>
+        ${episodes.length ? `<div class="ep-grid" id="ep-grid">${episodes.map(epHTML).join('')}</div><div class="ep-foot">单击分集选中，双击直接观看</div>` : emptyHTML('还没有视频数据', '点击「同步详情」拉取视频信息。', '', '')}
+      </div>
+
+      <div class="scrape-panel">
+        <div class="txt">已完成分集自动生成 <b>${moduleMediaType(d.module) === 'movie' ? '与视频同名的 .nfo' : 'tvshow.nfo'}</b>、<b>poster.jpg</b>、<b>fanart.jpg</b> 与分集 NFO。<br>目录：<code>${h(d.folder)}</code></div>
+        <div class="btns"><button class="btn sm" data-action="detail-nfo">刷新 NFO</button><button class="btn sm" data-action="detail-folder">打开文件夹</button></div>
+      </div>`;
+    updateEpSelection();
+  }
+
+  function updateEpisodeTile(number, taskState) {
+    const el = $(`.ep[data-ep="${Number(number)}"]`);
+    if (!el) return;
+    el.classList.remove('done', 'downloading', 'queued', 'failed');
+    const mapped = taskState === 'downloading' ? 'downloading' : 'queued';
+    el.classList.add(mapped);
+    const small = el.querySelector('small');
+    if (small) small.textContent = taskState === 'downloading' ? '下载中' : '排队中';
+  }
+
+  function epHTML(ep) {
+    const selected = state.epSelected.has(ep.ep);
+    const stateClass = ep.state === 'done' ? 'done' : ep.state === 'downloading' ? 'downloading' : ep.state === 'queued' ? 'queued' : ep.state === 'failed' ? 'failed' : '';
+    const stateText = ep.state === 'done' ? '已下载' : ep.state === 'downloading' ? '下载中' : ep.state === 'queued' ? '排队中' : ep.state === 'failed' ? '失败' : (ep.duration ? fmtDuration(ep.duration) : '待下载');
+    return `<div class="ep ${stateClass} ${selected ? 'selected' : ''}" data-ep="${ep.ep}" title="${h(ep.synopsis || ep.title || '')}">
+      ${ep.thumb ? `<img src="${h(ep.thumb)}" alt="" loading="lazy" onerror="this.style.display='none'">` : ''}
+      <b>${String(ep.ep).padStart(2, '0')}</b>
+      <small>${stateText}</small>
+      <span class="ep-dot"></span>
+    </div>`;
+  }
+
+  function updateEpSelection() {
+    $$('.ep[data-ep]').forEach((el) => el.classList.toggle('selected', state.epSelected.has(Number(el.dataset.ep))));
+    const count = $('#ep-selected-count');
+    if (count) count.textContent = state.epSelected.size;
+  }
+
+  // ---------------------------------------------------------------- downloads
+  async function renderDownloadsView() {
+    const token = ++renderToken;
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      const [tasksRes, historyRes] = await Promise.all([
+        api(gurl('/tasks?state=downloading,queued,failed&limit=500')),
+        api(gurl('/history')),
+      ]);
+      if (token !== renderToken) return;
+      state.tasks = tasksRes.tasks || [];
+      state.history = historyRes.items || [];
+      renderDownloads();
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('下载队列加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function summaryNumbers(s) {
+    return {
+      downloading: Number(s && s.downloading) || 0,
+      queued: Number(s && s.queued) || 0,
+      done: Number(s && s.done) || 0,
+      failed: Number(s && s.failed) || 0,
+    };
+  }
+
+  function updateSummaryCounts(s) {
+    const nums = summaryNumbers(s);
+    const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
+    set('sum-downloading', nums.downloading);
+    set('sum-queued', nums.queued);
+    set('sum-done', nums.done);
+    set('sum-failed', nums.failed);
+    set('sum-workers', (s && s.workers) || 0);
+    const paused = !!(s && s.paused);
+    set('sum-state', paused ? '已暂停' : '运行中');
+    const stateEl = document.getElementById('sum-state');
+    if (stateEl) stateEl.className = paused ? 'warn' : 'ok';
+  }
+
+  function renderDownloads() {
+    const tasks = state.tasks;
+    const active = tasks.filter((t) => t.state === 'downloading' || t.state === 'queued');
+    const failed = tasks.filter((t) => t.state === 'failed');
+    const summary = { ...(state.activity.summary || {}) };
+    $('#view').innerHTML = `
+      <div class="page-head"><h1>下载队列</h1><p>实时进度、失败重试与历史</p>
+        <div class="right">
+          <button class="btn sm" data-action="queue-toggle">${summary.paused ? '▶ 继续队列' : 'Ⅱ 暂停队列'}</button>
+          ${failed.length ? '<button class="btn sm pri" data-action="retry-all-failed">重试全部失败</button><button class="btn sm ghost" data-action="clear-failed">清理失败</button>' : ''}
+          <button class="btn sm ghost" data-action="tasks-clear">清除已完成</button>
+        </div></div>
+      <div class="summary-row">
+        <span class="${summary.paused ? 'warn' : 'ok'}" id="sum-state">${summary.paused ? '已暂停' : '运行中'}</span>
+        <span class="warn">下载中 <b id="sum-downloading">${summary.downloading || 0}</b></span>
+        <span>排队 <b id="sum-queued">${summary.queued || 0}</b></span>
+        <span class="ok">完成 <b id="sum-done">${summary.done || 0}</b></span>
+        <span class="${summary.failed ? 'accent' : ''}">失败 <b id="sum-failed">${summary.failed || 0}</b></span>
+        <span>并发 <b id="sum-workers">${summary.workers || 0}</b> 路</span>
+      </div>
+      <div id="downloads-live">${sectionActive(active)}${sectionFailed(failed)}</div>
+      <div class="section-title">最近完成 <span class="count">${state.history.length} 条</span></div>
+      ${state.history.length ? state.history.map(historyRow).join('') : '<div class="tag-empty">暂无下载记录</div>'}`;
+  }
+
+  function sectionActive(active) {
+    return `<div class="section-title">队列 <span class="count">${active.length} 个任务</span></div>
+      ${active.length ? `<div class="task-list">${active.map(taskRow).join('')}</div>` : '<div class="tag-empty">队列空闲 · <a href="#/library">去媒体库选择剧集下载</a></div>'}`;
+  }
+
+  function sectionFailed(failed) {
+    if (!failed.length) return '';
+    return `<div class="section-title">失败 <span class="count">${failed.length}</span></div>
+      <div class="task-list">${failed.map((t) => taskRow(t, true)).join('')}</div>`;
+  }
+
+  function taskRow(task, failed = false) {
+    const progress = Number(task.progress) || 0;
+    const speed = Number(task.speed) || 0;
+    const stateText = failed ? (task.error || '失败') : task.state === 'queued' ? '排队中' : '下载中';
+    return `<div class="task" data-task-id="${task.id}">
+      <div class="task-icon">${failed ? '!' : '↓'}</div>
+      <div class="task-main">
+        <div class="task-title">${h(task.drama_title || '')} <span style="color:var(--dim)">· 第 ${task.ep} 集</span></div>
+        <div class="task-sub ${failed ? 'task-error-link' : ''}" ${failed ? `data-action="task-error" data-id="${task.id}" title="${h(task.error || '')}"` : ''}>${h(stateText)} · ${h(QUALITY_LABEL[task.quality] || task.quality || '')}</div>
+        <div class="task-bar ${progress >= 100 ? 'done' : ''}"><span style="width:${progress}%"></span></div>
+      </div>
+      <div class="task-state">${failed ? '—' : progress.toFixed(0) + '%'}</div>
+      <div class="task-size">${fmtBytes(task.size || 0)}</div>
+      <div class="task-size">${failed ? '' : speed ? fmtBytes(speed) + '/s' : ''}</div>
+      <button class="icon" data-action="${failed ? 'task-retry' : 'task-cancel'}" data-id="${task.id}" data-drama="${task.drama_id}" data-ep="${task.ep}" title="${failed ? '重试' : '取消'}">${failed ? '↻' : '×'}</button>
+    </div>`;
+  }
+
+  function historyRow(item) {
+    return `<div class="task" style="grid-template-columns:32px minmax(0,1fr) 86px 66px 30px">
+      <div class="task-icon" style="color:var(--ok)">✓</div>
+      <div class="task-main"><div class="task-title">${h(item.title)} <span style="color:var(--dim)">· 第 ${item.ep} 集</span></div>
+        <div class="task-sub">${h(item.downloaded_at || '')}</div></div>
+      <div class="task-size">${fmtBytes(item.file_size || 0)}</div>
+      <div class="task-size">第 ${item.ep} 集</div>
+      <button class="icon" data-action="open-detail" data-id="${item.drama_id}" title="详情">ⓘ</button>
+    </div>`;
+  }
+
+  function updateTaskRows(tasks) {
+    const live = $('#downloads-live');
+    if (!live) return;
+    const activeNow = (state.tasks || []).filter((t) => t.state === 'downloading' || t.state === 'queued');
+    // 只在队列成员变化时重画「队列」区，绝不重画整页：避免超过 400 条时每轮轮询都闪一下
+    const sameSet = activeNow.length === tasks.length
+      && tasks.every((t) => activeNow.some((old) => String(old.id) === String(t.id)));
+    if (!sameSet) {
+      const failed = (state.tasks || []).filter((t) => t.state === 'failed');
+      state.tasks = [...tasks, ...failed];
+      live.innerHTML = sectionActive(tasks) + sectionFailed(failed);
+      updateSummaryCounts(state.activity.summary);
+      return;
+    }
+    tasks.forEach((task) => {
+      const row = document.querySelector(`.task[data-task-id="${task.id}"]`);
+      if (!row) return;
+      const bar = row.querySelector('.task-bar span');
+      if (bar) bar.style.width = `${Number(task.progress) || 0}%`;
+      const stateEl = row.querySelector('.task-state');
+      if (stateEl) stateEl.textContent = `${(Number(task.progress) || 0).toFixed(0)}%`;
+      const sizes = row.querySelectorAll('.task-size');
+      if (sizes[0]) sizes[0].textContent = fmtBytes(task.size || 0);
+      if (sizes[1]) sizes[1].textContent = task.speed ? fmtBytes(task.speed) + '/s' : '';
+    });
+    updateSummaryCounts(state.activity.summary);
+  }
+
+  // ------------------------------------------------------------------ updates
+  async function renderUpdatesView() {
+    const token = ++renderToken;
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      const res = await api(gurl('/updates'));
+      if (token !== renderToken) return;
+      const items = res.items || [];
+      $('#view').innerHTML = `
+        <div class="page-head"><h1>更新提醒</h1><p>发现新分集，一键补全</p>
+          <div class="right">${items.length ? '<button class="btn pri" data-action="update-all">一键下载全部更新</button>' : ''}</div></div>
+        ${items.length ? items.map(updateRow).join('') : emptyHTML('暂时没有更新', '重新扫描模块后，新分集会自动出现在这里。', '去采集', 'open-scan')}`;
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function updateRow(item) {
+    const added = Math.max(0, (item.total_ep || 0) - (item.prev_total_ep || 0));
+    return `<div class="update-row">
+      <img src="${h(item.cover || '')}" alt="" onerror="this.style.visibility='hidden'">
+      <div>
+        <div class="update-title">${h(item.title)}</div>
+        <div class="update-sub">${h(item.module_label || '')} · 已下载 ${item.done_ep || 0}/${item.total_ep || 0} 集 · ${h(item.status_text || '')}</div>
+        <div class="update-delta">↑ 新增 ${added} 集${item.prev_total_ep ? `（${item.prev_total_ep} → ${item.total_ep}）` : ''}</div>
+      </div>
+      <div class="update-actions">
+        <button class="btn sm pri" data-action="update-download" data-id="${item.id}">下载更新</button>
+        <button class="btn sm" data-action="open-detail" data-id="${item.id}">详情</button>
+        <button class="btn sm ghost" data-action="update-ignore" data-id="${item.id}">忽略</button>
+      </div>
+    </div>`;
+  }
+
+  // -------------------------------------------------------------- subscriptions
+  async function renderSubscriptionsView() {
+    const token = ++renderToken;
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      const res = await api(gurl('/subscriptions'));
+      if (token !== renderToken) return;
+      state.subscriptions = res.items || [];
+      const updates = state.subscriptions.filter((i) => i.has_update).length;
+      const auto = state.subscriptions.filter((i) => i.sub_auto).length;
+      $('#view').innerHTML = `
+        <div class="page-head"><h1>订阅追更</h1><p>扫库发现新分集后自动下载；可单独设置画质</p>
+          <div class="right">
+            <button class="btn sm" data-action="sub-download-all">下载全部更新</button>
+            <button class="btn pri" data-action="open-scan">＋ 开始采集</button>
+          </div></div>
+        <div class="summary-row">
+          <span>订阅 <b>${state.subscriptions.length}</b> 部</span>
+          <span class="accent">有更新 <b>${updates}</b></span>
+          <span class="ok">自动下载 <b>${auto}</b></span>
+        </div>
+        ${state.subscriptions.length ? state.subscriptions.map(subRow).join('') : emptyHTML('还没有订阅', '在媒体库卡片上点 ◉，或进入详情页点「订阅追更」。', '去媒体库', 'go-library')}`;
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('订阅页加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function subRow(item) {
+    const total = item.total_ep || 0;
+    const done = item.done_ep || 0;
+    const progress = pct(done, total);
+    const quality = item.sub_quality || state.quality;
+    const lastAuto = item.last_auto_at ? `上次自动 ${shortTime(item.last_auto_at)} +${item.last_auto_count || 0} 集` : '尚未自动下载';
+    return `<div class="sub-row">
+      <img src="${h(item.cover || '')}" alt="" onerror="this.style.visibility='hidden'">
+      <div class="sub-main">
+        <div class="sub-title">${h(item.title)}
+          ${item.has_update ? '<span class="badge red">有更新</span>' : ''}
+          <span class="badge ${item.sub_auto ? 'amber' : ''}">${item.sub_auto ? '自动下载' : '仅提醒'}</span>
+        </div>
+        <div class="sub-meta">
+          <span>${h(item.module_label || '')}</span>
+          <span>已下载 ${done}/${total || '?'} 集</span>
+          <span>${h(QUALITY_LABEL[quality] || quality)}</span>
+          <span>${h(lastAuto)}</span>
+        </div>
+        <div class="sub-progress"><div class="bar"><i style="width:${progress}%"></i></div><span>${progress}%</span></div>
+      </div>
+      <div class="sub-actions">
+        <select class="select" data-sub-quality data-id="${item.id}">
+          <option value="hevc" ${quality === 'hevc' ? 'selected' : ''}>HEVC 原画</option>
+          <option value="h264" ${quality === 'h264' ? 'selected' : ''}>H264 原画</option>
+          <option value="720p" ${quality === '720p' ? 'selected' : ''}>720P 压缩</option>
+        </select>
+        <label class="sub-auto"><input type="checkbox" data-sub-auto data-id="${item.id}" ${item.sub_auto ? 'checked' : ''}> 自动下载新集</label>
+        <div class="line">
+          <button class="btn sm pri" data-action="sub-download" data-id="${item.id}">下载更新</button>
+          <button class="btn sm" data-action="open-detail" data-id="${item.id}">详情</button>
+          <button class="btn sm ghost" data-action="sub-unsubscribe" data-id="${item.id}">取消</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  // ----------------------------------------------------------------- creators
+  async function renderCreatorsView() {
+    const token = ++renderToken;
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      const res = await api(gurl('/creator-subs'));
+      if (token !== renderToken) return;
+      state.creators = res.items || [];
+      const enabled = state.creators.filter((c) => c.enabled).length;
+      const auto = state.creators.filter((c) => c.auto_download).length;
+      const videos = state.creators.reduce((sum, c) => sum + (c.videos || 0), 0);
+      const done = state.creators.reduce((sum, c) => sum + (c.done || 0), 0);
+      const baseOk = !!res.base;
+      $('#view').innerHTML = `
+        <div class="page-head"><h1>演员订阅</h1><p>订阅博主主页，扫描遍历全部翻页；新影片自动下载并刮削为 Emby 电影。也可以只粘贴一个视频地址，下载单部影片。</p>
+          <div class="right">
+            <button class="btn sm" data-action="creator-download-all">下载全部未完成</button>
+            <button class="btn sm" data-action="open-scan">扫描全部博主</button>
+            ${Number(res.translate_pending) ? `<button class="btn sm" data-action="creator-translate-all">翻译待译 ${res.translate_pending}</button>` : ''}
+            <button class="btn" data-action="video-add">＋ 单个影片</button>
+            <button class="btn pri" data-action="creator-add">＋ 添加博主</button>
+          </div></div>
+        <div class="creator-summary">
+          <div class="glyph">▷</div>
+          <div class="info">
+            <b>欧美影视站点 ${baseOk ? '已配置' : '未配置'} <span class="site-pill ${baseOk ? 'ok' : 'warn'}" style="margin-left:6px">${baseOk ? h(res.base) : '去设置页填写'}</span></b>
+            <span>订阅 <b style="display:inline;color:var(--text)">${state.creators.length}</b> 位博主（启用 ${enabled} · 自动下载 ${auto}） · 影片 <b style="display:inline;color:var(--text)">${videos}</b> 部 · 已下载 <b style="display:inline;color:var(--text)">${done}</b> 部</span>
+          </div>
+          <div class="right">
+            <button class="btn sm" data-action="site-check" data-source="ph">测试连接</button>
+            <a class="btn sm ghost" href="#/settings">站点设置</a>
+          </div>
+        </div>
+        ${state.creators.length ? `<div class="creator-grid">${state.creators.map(creatorCard).join('')}</div>`
+          : emptyHTML('还没有演员订阅', '粘贴博主页地址（model / channels / users 页面链接）订阅博主，头像与名称会自动抓取。', '添加博主', 'creator-add')}`;
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('演员订阅加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function creatorCard(item) {
+    const quality = item.quality || '';
+    const avatar = item.avatar
+      ? `<img class="creator-avatar" src="${h(item.avatar)}" alt="" onerror="this.style.display='none'">`
+      : `<div class="creator-avatar creator-avatar-empty">${h((item.name || '?').trim().charAt(0).toUpperCase())}</div>`;
+    const lastScan = item.last_scan_at
+      ? `上次采集 ${shortTime(item.last_scan_at)}${Number(item.last_new_count) ? ` · 新增 ${item.last_new_count} 部` : ''}`
+      : '尚未采集';
+    return `<div class="creator-card ${item.enabled ? '' : 'off'}">
+      <div class="creator-head">
+        ${avatar}
+        <div class="creator-id">
+          <div class="creator-name">${h(item.name || item.creator_key || '博主')}
+            ${item.enabled ? '' : '<span class="badge">已停用</span>'}
+            <span class="badge ${item.auto_download ? 'amber' : ''}">${item.auto_download ? '自动下载' : '仅采集'}</span>
+            ${Number(item.translate_pending) ? `<span class="badge">待译 ${item.translate_pending}</span>` : ''}
+          </div>
+          <div class="creator-url" title="${h(item.page_url || '')}">${h(item.page_url || item.creator_key || '')}</div>
+        </div>
+      </div>
+      <div class="creator-stats">
+        <div class="creator-stat"><b>${item.videos || 0}</b><span>影片</span></div>
+        <div class="creator-stat ok"><b>${item.done || 0}</b><span>已下载</span></div>
+        <div class="creator-stat ${Number(item.downloading) ? 'accent' : ''}"><b>${item.downloading || 0}</b><span>下载中</span></div>
+        <div class="creator-stat"><b>${Number(item.max_pages) > 0 ? item.max_pages : '全部'}</b><span>采集页数</span></div>
+      </div>
+      <div class="creator-meta"><span>${h(lastScan)}</span></div>
+      <div class="creator-foot">
+        <select data-creator-quality data-id="${item.id}">
+          <option value="" ${!quality ? 'selected' : ''}>默认画质</option>
+          <option value="hevc" ${quality === 'hevc' ? 'selected' : ''}>HEVC 原画</option>
+          <option value="h264" ${quality === 'h264' ? 'selected' : ''}>H264 原画</option>
+          <option value="720p" ${quality === '720p' ? 'selected' : ''}>720P 压缩</option>
+        </select>
+        <label class="creator-auto"><input type="checkbox" data-creator-auto data-id="${item.id}" ${item.auto_download ? 'checked' : ''}> 自动下载新片</label>
+        <div class="creator-actions">
+          <button class="btn sm pri" data-action="creator-scan" data-id="${item.id}">立即采集</button>
+          <button class="btn sm" data-action="creator-translate" data-id="${item.id}" ${Number(item.translate_pending) ? '' : 'disabled title="该演员的标题都已是中文"'}>翻译标题${Number(item.translate_pending) ? ` (${item.translate_pending})` : ''}</button>
+          <button class="btn sm" data-action="creator-refresh" data-id="${item.id}">刷新资料</button>
+          <button class="btn sm ghost" data-action="creator-probe" data-id="${item.id}" title="抓一页博主页，看解析到多少条">解析诊断</button>
+          <button class="btn sm ghost" data-action="creator-toggle" data-id="${item.id}">${item.enabled ? '停用' : '启用'}</button>
+          <button class="btn sm ghost" data-action="creator-delete" data-id="${item.id}">删除</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function openVideoAddModal() {
+    const modal = openModal(`
+      ${modalHead('添加单个影片')}
+      <div class="mbody">
+        <div class="field"><label>影片详情页地址</label>
+          <input id="video-url" type="text" placeholder="https://站点/view_video.php?viewkey=…">
+          <div class="help">粘贴视频页链接（链接里需含 viewkey=）。只入库这一部影片，不需要订阅整个博主；添加后可直接选画质下载。</div>
+        </div>
+        <div class="scan-note" style="margin-top:12px">「自动下载最短时长」只拦截后台自动下载，手动添加/下载不受限制。</div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="video-save">添加影片</button></div>
+    `);
+    modal.q('#video-save').addEventListener('click', async () => {
+      const url = modal.q('#video-url').value.trim();
+      if (!url) { toast('请填写影片地址', 'err'); return; }
+      modal.q('#video-save').disabled = true;
+      try {
+        const res = await api('/film/video', { method: 'POST', body: { url } });
+        modal.close();
+        toast(res.message || '已添加影片', 'ok');
+        loadStats();
+        if (state.route.name === 'creators') renderCreatorsView();
+        if (res.drama_id) openDownloadDialog([res.drama_id]);
+      } catch (err) {
+        modal.q('#video-save').disabled = false;
+        toast(err.message, 'err');
+      }
+    });
+  }
+
+  function openCreatorAddModal() {
+    const modal = openModal(`
+      ${modalHead('添加演员订阅')}
+      <div class="mbody">
+        <div class="field"><label>博主页地址</label>
+          <input id="creator-url" type="text" placeholder="https://站点/model/用户名（或 /channels/…、/users/…）">
+          <div class="help">粘贴博主主页或视频列表页链接，名称与头像（#getAvatar）会自动抓取。</div>
+        </div>
+        <div class="field"><label>下载画质</label>
+          <select id="creator-quality">
+            <option value="">跟随分区默认</option>
+            <option value="hevc">HEVC 原画（取最高画质直链）</option>
+            <option value="h264">H264 原画</option>
+            <option value="720p">720P</option>
+          </select></div>
+        <div class="field"><label>采集页数上限（0 = 全部页）</label><input type="number" id="creator-pages" min="0" value="0"></div>
+        <label class="checkbox-line" style="margin-bottom:7px"><input type="checkbox" id="creator-auto" checked> 扫描发现新影片时自动下载</label>
+        <label class="checkbox-line"><input type="checkbox" id="creator-enabled" checked> 立即启用订阅</label>
+        <div class="scan-note" style="margin-top:12px">需要先到「设置 → 欧美影视站点」填写站点根地址。采集会遍历该博主全部翻页，每部影片单独刮削为 Emby 电影（标题自动翻译可用设置开关）。</div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="creator-save">添加订阅</button></div>
+    `);
+    modal.q('#creator-save').addEventListener('click', async () => {
+      const url = modal.q('#creator-url').value.trim();
+      if (!url) { toast('请填写博主页地址', 'err'); return; }
+      const payload = {
+        url,
+        quality: modal.q('#creator-quality').value,
+        max_pages: Number(modal.q('#creator-pages').value) || 0,
+        auto_download: modal.q('#creator-auto').checked,
+        enabled: modal.q('#creator-enabled').checked,
+      };
+      modal.q('#creator-save').disabled = true;
+      try {
+        const res = await api(gurl('/creator-subs'), { method: 'POST', body: payload });
+        modal.close();
+        toast(res.message || '已添加演员订阅', res.warning ? '' : 'ok');
+        renderCreatorsView();
+      } catch (err) {
+        toast(err.message, 'err');
+        modal.q('#creator-save').disabled = false;
+      }
+    });
+  }
+
+  // ----------------------------------------------------------------- schedules
+  const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日'];
+
+  async function renderSchedulesView() {
+    const token = ++renderToken;
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      const res = await api(gurl('/schedules'));
+      if (token !== renderToken) return;
+      state.schedules = res.items || [];
+      const runningId = res.active_schedule_id;
+      const marks = res.marks || [];
+      const markLabel = (key) => {
+        const m = marks.find((x) => x.module === key);
+        if (!m || !m.full_at) return '<span style="color:var(--dim)">未全量</span>';
+        return `已全量 <span style="color:var(--dim)">${h(shortTime(m.full_at) || '')}</span>`;
+      };
+      $('#view').innerHTML = `
+        <div class="page-head"><h1>定时任务</h1><p>增量模式：已经完整翻完过一遍的模块只扫最新 1 页，没全量过的模块先全量扫一次并记录；手动「开始采集」且不限页数即视为全量</p>
+          <div class="right"><button class="btn pri" data-action="sched-new">＋ 新建定时任务</button></div></div>
+        <div class="summary-row">
+          <span>任务 <b>${state.schedules.length}</b> 个</span>
+          <span class="ok">启用 <b>${state.schedules.filter((s) => s.enabled).length}</b></span>
+          <span>${runningId ? `正在由任务 #${runningId} 执行` : '调度器运行中'}</span>
+        </div>
+        ${marks.length ? `<div class="summary-row" style="margin:8px 0 4px">全量覆盖：${marks.map((m) => `<span>${h(moduleLabel(m.module))} ${markLabel(m.module)}</span>`).join('')}</div>` : ''}
+        <div class="summary-row" style="margin:0 0 4px">
+          <button class="btn sm" data-action="mark-full">把现有库标记为已全量</button>
+          <span style="color:var(--dim)">老库早先手动扫过但没记录时点这个，避免定时任务再全量跑一遍</span>
+        </div>
+        ${state.schedules.length ? `<div class="sched-grid">${state.schedules.map((s) => scheduleCard(s, runningId)).join('')}</div>`
+          : emptyHTML('还没有定时任务', '例如每天 03:00 自动扫全库，扫完后自动补下订阅剧的新集。', '新建定时任务', 'sched-new')}
+        <div class="scan-note" style="margin-top:14px">增量规则：某模块第一次被定时任务扫到、且从没全量过，会完整扫一遍并记录；之后每次只扫最新 1 页抓更新。手动「开始采集」且不限页数也算全量。时区跟随服务器本地时间（当前为 Asia/Shanghai），离线期间错过的任务不补跑。</div>`;
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('定时任务加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  function scheduleCard(schedule, runningId) {
+    const days = new Set(schedule.weekdays || []);
+    const modules = (schedule.modules || []).map(moduleLabel).join(' / ') || '全部模块';
+    const running = Number(runningId) === Number(schedule.id);
+    return `<div class="sched-card ${schedule.enabled ? '' : 'off'}">
+      <div class="sched-top">
+        <div class="sched-time">${h(schedule.time)}</div>
+        <div style="flex:1;min-width:0">
+          <div class="sched-name">${h(schedule.name)}</div>
+          <div class="sched-days">${WEEKDAY_LABELS.map((label, i) => `<span class="${days.has(i) ? 'on' : ''}">${label}</span>`).join('')}</div>
+        </div>
+        <span class="badge ${running ? 'amber' : schedule.enabled ? 'green' : ''}">${running ? '执行中' : schedule.enabled ? '启用' : '暂停'}</span>
+      </div>
+      <div class="sched-meta">
+        <span>模块：<b>${h(modules)}</b></span>
+        <span>下次：<b>${h(shortTime(schedule.next_run_at) || '—')}</b></span>
+      </div>
+      <div class="sched-meta">
+        <span>上次：<b>${h(shortTime(schedule.last_run_at) || '—')}</b></span>
+        <span>${h(schedule.last_status || '等待执行')}${schedule.last_message ? ` · ${h(schedule.last_message)}` : ''}</span>
+      </div>
+      <div class="sched-actions">
+        <button class="btn sm pri" data-action="sched-run" data-id="${schedule.id}">立即执行</button>
+        <button class="btn sm" data-action="sched-toggle" data-id="${schedule.id}">${schedule.enabled ? '暂停' : '启用'}</button>
+        <button class="btn sm" data-action="sched-edit" data-id="${schedule.id}">编辑</button>
+        <button class="btn sm ghost" data-action="sched-delete" data-id="${schedule.id}">删除</button>
+      </div>
+    </div>`;
+  }
+
+  function openScheduleModal(schedule = null) {
+    const editing = !!schedule;
+    const current = schedule || {
+      name: '每日全量扫库', time: '03:00', weekdays: [0, 1, 2, 3, 4, 5, 6],
+      modules: modulesOfGroup(state.group).map((m) => m.key), details: 1, enabled: 1,
+    };
+    const days = new Set((current.weekdays || []).map(Number));
+    const modules = new Set(current.modules || []);
+    const modal = openModal(`
+      ${modalHead(editing ? '编辑定时任务' : '新建定时任务')}
+      <div class="mbody">
+        <div class="field"><label>任务名称</label><input id="sched-name" type="text" value="${h(current.name || '')}" placeholder="每日全量扫库"></div>
+        <div class="field"><label>执行时间</label><input id="sched-time" type="time" value="${h(current.time || '03:00')}"></div>
+        <div class="field"><label>执行日</label><div class="fchips" id="sched-days">
+          ${WEEKDAY_LABELS.map((label, i) => `<button class="gb ${days.has(i) ? 'on' : ''}" data-day="${i}">周${label}</button>`).join('')}
+        </div></div>
+        <div class="field"><label>采集模块</label><div class="scan-options">
+          ${modulesOfGroup(state.group).map((m) => `<label class="check-card"><input type="checkbox" class="sched-module" value="${m.key}" ${modules.has(m.key) ? 'checked' : ''}><span class="name">${m.label}</span></label>`).join('')}
+        </div></div>
+        <label class="checkbox-line" style="margin-bottom:8px"><input type="checkbox" id="sched-details" ${current.details ? 'checked' : ''}> 同步详情与分集（自动下载必需）</label>
+        <label class="checkbox-line"><input type="checkbox" id="sched-enabled" ${current.enabled ? 'checked' : ''}> 创建后立即启用</label>
+        <div class="scan-note" style="margin-top:12px">定时任务执行的是全量扫库（最新 + 热播 + 精选 / 演员订阅），会按订阅设置自动下载新集。</div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="sched-save">保存</button></div>
+    `, { wide: true });
+    $$('#sched-days .gb', modal.mask).forEach((btn) => btn.addEventListener('click', () => btn.classList.toggle('on')));
+    modal.q('#sched-save').addEventListener('click', async () => {
+      const name = modal.q('#sched-name').value.trim() || '全量扫库';
+      const time = modal.q('#sched-time').value || '03:00';
+      const selectedDays = $$('#sched-days .gb', modal.mask).filter((b) => b.classList.contains('on')).map((b) => Number(b.dataset.day));
+      const selectedModules = $$('.sched-module', modal.mask).filter((i) => i.checked).map((i) => i.value);
+      if (!selectedDays.length) { toast('至少选择一天', 'err'); return; }
+      if (!selectedModules.length) { toast('至少选择一个模块', 'err'); return; }
+      const payload = {
+        name, time, weekdays: selectedDays, modules: selectedModules, group: state.group,
+        details: modal.q('#sched-details').checked,
+        enabled: modal.q('#sched-enabled').checked,
+      };
+      try {
+        if (editing) await api(`/schedules/${schedule.id}`, { method: 'PUT', body: payload });
+        else await api('/schedules', { method: 'POST', body: payload });
+        modal.close();
+        toast(editing ? '定时任务已更新' : '定时任务已创建', 'ok');
+        renderSchedulesView();
+      } catch (err) { toast(err.message, 'err'); }
+    });
+  }
+
+  // --------------------------------------------------------------------- scans
+  async function renderScansView() {
+    const token = ++renderToken;
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      const res = await api(gurl('/scans?limit=60'));
+      if (token !== renderToken) return;
+      state.scanRuns = res.items || [];
+      $('#view').innerHTML = `
+        <div class="page-head"><h1>扫描历史</h1><p>最近 60 次扫库记录；中断后可继续（已同步详情会跳过）</p></div>
+        ${state.scanRuns.length ? state.scanRuns.map((run) => {
+          const opts = run.options || {};
+          const modules = (opts.modules || []).map(moduleLabel).join(' / ') || run.module || '—';
+          const running = run.state === 'running';
+          const resumable = ['canceled', 'error', 'interrupted'].includes(run.state);
+          const stateText = running ? '扫描中' : run.state === 'done' ? '完成' : run.state === 'canceled' ? '已停止' : run.state === 'error' ? '异常' : run.state === 'interrupted' ? '已中断' : run.state;
+          return `<div class="scan-run ${run.state}">
+            <div class="scan-run-main">
+              <div class="scan-run-title"><b>#${run.id}</b><span class="state">${h(stateText)}</span><span>${h(modules)}</span></div>
+              <div class="scan-run-sub">${h(shortTime(run.started_at) || '')} → ${h(shortTime(run.finished_at) || '进行中')}</div>
+              <div class="scan-run-stats"><span>发现 <b>${run.found || 0}</b></span><span>新增 <b>${run.new_count || 0}</b></span><span>更新 <b>${run.updated_count || 0}</b></span></div>
+              <div class="scan-run-msg">${h(run.message || '')}</div>
+            </div>
+            <div class="scan-run-actions">
+              ${run.resumed_from ? `<span class="tag">续 #${run.resumed_from}</span>` : ''}
+              ${resumable ? `<button class="btn sm pri" data-action="scan-resume" data-id="${run.id}">继续扫描</button>` : ''}
+              ${running ? '<span class="tag">进行中</span>' : ''}
+            </div>
+          </div>`;
+        }).join('') : emptyHTML('还没有扫描记录', '开始一次采集后，这里会保留历史。', '开始采集', 'open-scan')}
+      `;
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('扫描历史加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  // ---------------------------------------------------------------- duplicates
+  function syncDupSelection() {
+    const count = state.dupSelected.size;
+    const label = $('#dup-selected-count');
+    if (label) label.textContent = count;
+    $$('.dup-card[data-dup-id]').forEach((card) => {
+      const id = Number(card.dataset.dupId);
+      const selected = state.dupSelected.has(id);
+      card.classList.toggle('selected', selected);
+      const check = card.querySelector('input[data-action="dup-check"]');
+      if (check) check.checked = selected;
+    });
+    $$('[data-action^="dup-batch-"]').forEach((btn) => { btn.disabled = count === 0; });
+  }
+
+  function allDuplicateItems() {
+    return (state.duplicates || []).flatMap((g) => g.items || []);
+  }
+
+  async function renderDuplicatesView() {
+    const token = ++renderToken;
+    if (state.group === 'film') {
+      // 欧美影视不参与同名去重：同名影片各自独立展示
+      $('#view').innerHTML = `
+        <div class="page-head"><h1>重复剧</h1><p>同名去重只作用于短剧分区</p></div>
+        ${emptyHTML('欧美影视不参与同名去重', '同名影片各自独立展示，无需处理重复版本。', '', '')}
+      `;
+      return;
+    }
+    $('#view').innerHTML = '<div class="skeleton" style="height:120px;border-radius:12px"></div>';
+    try {
+      const res = await api(gurl('/duplicates'));
+      if (token !== renderToken) return;
+      state.duplicates = res.groups || [];
+      const existingIds = new Set(state.duplicates.flatMap((g) => g.items.map((i) => i.id)));
+      state.dupSelected = new Set([...state.dupSelected].filter((id) => existingIds.has(id)));
+      $('#view').innerHTML = `
+        <div class="page-head"><h1>重复剧</h1><p>同名剧默认只展示一个版本；内容不同的可「独立保留」，目录名会自动带站点 ID 防止覆盖</p></div>
+        <div class="dup-toolbar">
+          <span>已选 <b id="dup-selected-count">${state.dupSelected.size}</b> 个版本</span>
+          <button class="btn sm ghost" data-action="dup-select-all">全选</button>
+          <button class="btn sm ghost" data-action="dup-select-hidden">全选隐藏</button>
+          <button class="btn sm ghost" data-action="dup-select-clear">清空</button>
+          <span class="divider"></span>
+          <button class="btn sm" data-action="dup-batch-keep">独立保留</button>
+          <button class="btn sm ghost" data-action="dup-batch-unkeep">取消独立</button>
+          <button class="btn sm" data-action="dup-batch-subscribe">批量订阅</button>
+          <button class="btn sm pri" data-action="dup-batch-download">批量下载</button>
+          <span class="dup-hint">批量订阅/下载会自动独立保留隐藏版本</span>
+        </div>
+        ${state.duplicates.length ? state.duplicates.map((group) => `
+          <div class="dup-group">
+            <div class="dup-head"><b>${h(group.title)}</b><span>${group.items.length} 个版本</span>${group.manual ? '<span class="pill warn">手动指定</span>' : ''}</div>
+            <div class="dup-grid">
+              ${group.items.map((item) => `<div class="dup-card ${item.is_duplicate ? 'hidden-version' : 'preferred'} ${item.keep_separate ? 'kept-version' : ''} ${state.dupSelected.has(item.id) ? 'selected' : ''}" data-dup-id="${item.id}">
+                <label class="dup-check" title="选择"><input type="checkbox" data-action="dup-check" data-id="${item.id}" ${state.dupSelected.has(item.id) ? 'checked' : ''}></label>
+                <img src="${h(item.cover || '')}" alt="" onerror="this.style.visibility='hidden'">
+                <div class="dup-main">
+                  <div class="dup-title">${h(item.title)}</div>
+                  <div class="dup-sub">${h(item.source_label || '')} · ${h(item.module_label || '')} · #${h(item.raw_site_id || '')} · ${item.done_ep || 0}/${item.total_ep || 0} 集</div>
+                  <div class="dup-tags">
+                    <span class="tag">${item.is_duplicate ? '已隐藏' : '当前展示'}</span>
+                    ${item.keep_separate ? '<span class="tag">独立保留</span>' : ''}
+                    ${item.manual_preferred ? '<span class="tag">手动主版本</span>' : ''}
+                  </div>
+                </div>
+                <div class="dup-actions">
+                  ${item.is_duplicate ? `<button class="btn sm pri" data-action="dup-prefer" data-id="${item.id}">设为主版本</button>` : ''}
+                  ${item.keep_separate ? `<button class="btn sm ghost" data-action="dup-keep" data-id="${item.id}" data-keep="0">取消独立</button>` : `<button class="btn sm" data-action="dup-keep" data-id="${item.id}" data-keep="1">独立保留</button>`}
+                  <button class="btn sm" data-action="dup-subscribe" data-id="${item.id}">${item.subscribed ? '已订阅' : '订阅'}</button>
+                  <button class="btn sm pri" data-action="dup-download" data-id="${item.id}">下载</button>
+                  ${!item.is_duplicate && group.manual ? `<button class="btn sm ghost" data-action="dup-auto" data-id="${item.id}">恢复自动</button>` : ''}
+                </div>
+              </div>`).join('')}
+            </div>
+          </div>`).join('') : emptyHTML('没有同名重复剧', '当前媒体库没有同名分组。', '', '')}
+      `;
+      syncDupSelection();
+    } catch (err) {
+      if (token === renderToken) $('#view').innerHTML = emptyHTML('重复剧加载失败', err.message, '重试', 'reload');
+    }
+  }
+
+  // --------------------------------------------------------------------- tags
+  async function renderTagsView() {
+    await loadTags();
+    const tags = state.tags || [];
+    const excluded = state.excludedTags || [];
+    const excludedNames = new Set(excluded.map((t) => t.name));
+    const siteTags = (state.stats && state.stats.site_tags) || [];
+    const allNames = [...new Set([...siteTags.map((t) => t.name), ...tags.map((t) => t.name), ...excluded.map((t) => t.name)])];
+    $('#view').innerHTML = `
+      <div class="page-head"><h1>标签管理</h1><p>整理媒体库；排除的标签会全局隐藏相关剧集</p></div>
+
+      <div class="panel" style="margin-bottom:14px">
+        <h2 style="font-size:13px;margin-bottom:6px">排除标签</h2>
+        <p class="hint" style="margin-bottom:9px">加入后，含该标签的剧不再出现在媒体库、更新提醒、订阅和统计中。恢复后重新显示，文件不会删除。</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input id="exclude-tag-input" list="all-tag-names" type="text" placeholder="输入或选择要排除的标签，例如：乱伦 / 已下载" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--line2);background:var(--bg2);outline:none;min-width:240px;flex:1;max-width:380px">
+          <datalist id="all-tag-names">${allNames.map((n) => `<option value="${h(n)}"></option>`).join('')}</datalist>
+          <button class="btn pri" data-action="exclude-tag">排除标签</button>
+        </div>
+        <div class="excluded-list" style="margin-top:10px">
+          ${excluded.length ? excluded.map((t) => `<span class="excluded-chip">${h(t.name)}<button data-action="restore-tag" data-name="${h(t.name)}" title="恢复显示">恢复</button></span>`).join('') : '<span class="hint">还没有排除标签</span>'}
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:14px">
+        <h2 style="font-size:13px;margin-bottom:9px">题材标签 <small style="color:var(--dim);font-weight:400">${siteTags.length} 个</small></h2>
+        <div class="tag-grid">
+          ${siteTags.length ? siteTags.map((tag) => `<div class="tag-card">
+            <span class="tag-dot" style="background:#7db6d9"></span>
+            <b>${h(tag.name)}</b><small>${tag.count} 部</small>
+            <button class="icon" data-action="set-site-tag" data-site-tag="${h(tag.name)}" title="筛选">⌕</button>
+            <button class="icon" data-action="exclude-tag" data-name="${h(tag.name)}" title="排除该标签">⊘</button>
+          </div>`).join('') : '<div class="tag-empty">暂无可排除的题材标签</div>'}
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2 style="font-size:13px;margin-bottom:9px">自建标签</h2>
+        <div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+          <input id="new-tag-name" type="text" placeholder="新标签，例如：精品 / 待二刷" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--line2);background:var(--bg2);outline:none;min-width:240px;flex:1;max-width:380px">
+          <input id="new-tag-color" type="color" value="#ff5c7a" style="width:36px;height:36px;border:1px solid var(--line2);border-radius:8px;background:var(--bg2);padding:3px">
+          <button class="btn pri" data-action="tag-create">创建标签</button>
+        </div>
+        <div class="tag-grid">
+          ${tags.length ? tags.filter((tag) => !excludedNames.has(tag.name)).map((tag) => `<div class="tag-card">
+            <span class="tag-dot" style="background:${h(tag.color)}"></span>
+            <b>${h(tag.name)}</b><small>${tag.count} 部${tag.kind === 'system' ? ' · 自动' : ''}</small>
+            <button class="icon" data-action="set-tag" data-tag="${h(tag.name)}" title="筛选">⌕</button>
+            <button class="icon" data-action="exclude-tag" data-name="${h(tag.name)}" title="排除该标签">⊘</button>
+            ${tag.kind === 'system' ? '' : `<button class="icon" data-action="tag-delete" data-id="${tag.id}" title="删除">×</button>`}
+          </div>`).join('') : '<div class="tag-empty">还没有自建标签</div>'}
+        </div>
+      </div>`;
+    const input = $('#exclude-tag-input');
+    if (input) input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        $('[data-action="exclude-tag"]').click();
+      }
+    });
+  }
+
+  // ----------------------------------------------------------------- settings
+  // ------------------------------------------------------------- 字幕翻译（独立页）
+  async function renderSubtitlesView() {
+    let conf = {};
+    try { conf = await api('/subtitles/config'); } catch (_) {}
+    const s = conf || {};
+    const asrKind = s.asr_kind === 'deepseek' ? 'DeepSeek /v1/tools/asr' : 'OpenAI /audio/transcriptions';
+    $('#view').innerHTML = `
+      <div class="page-head">
+        <h1>字幕翻译</h1>
+        <p>抽内嵌字幕（没有就语音识别）→ 大模型逐句译成中文 → 只保留 <code>&lt;视频&gt;.zh.srt</code>。配置跨分区生效。</p>
+        <div class="right">
+          <button class="btn" data-action="sub-save">保存配置</button>
+          <button class="btn pri" data-action="subtitle-queue">生成全部缺失字幕</button>
+        </div>
+      </div>
+      <div class="summary-row" id="subtitle-summary"><span>读取中…</span></div>
+
+      <div class="panel" style="margin-top:12px">
+        <h2>① 大模型（翻译）<span class="site-pill ${s.llm_ready ? 'ok' : 'warn'}">${s.llm_ready ? '已配置' : '未配置'}</span></h2>
+        <div class="field">
+          <label>接口地址</label>
+          <input type="text" data-sub="llm_base" value="${h(s.llm_base || '')}" placeholder="https://api.deepseek.com/v1">
+        </div>
+        <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>模型名</label>
+            <input type="text" data-sub="llm_model" value="${h(s.llm_model || '')}" placeholder="deepseek-flash"></div>
+          <div style="flex:1"><label>API Key</label>
+            <input type="password" data-sub="llm_key" value="${h(s.llm_key || '')}" placeholder="sk-..."></div>
+        </div>
+        <div class="help">DeepSeek：地址 <code>https://api.deepseek.com/v1</code>，模型 <code>deepseek-flash</code>（V4.1 Flash 的正式 API 名；<code>deepseek-v4.1-flash</code> 会 400）。检测到 deepseek 地址会自动关思考模式。留空则复用设置页里那套 OpenAI 兼容配置。</div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+          <button class="btn sm" data-action="sub-test">测试连接</button>
+          <span class="help" id="subtitle-test-result" style="margin:0"></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>② 语音识别（视频没有内嵌字幕时）<span class="site-pill ${s.asr_ready ? 'ok' : 'warn'}">${s.asr_ready ? '已配置' : '未配置'}</span></h2>
+        <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>接口地址</label>
+            <input type="text" data-sub="asr_base" value="${h(s.asr_base || '')}" placeholder="留空复用上面的地址"></div>
+          <div style="flex:1"><label>模型</label>
+            <input type="text" data-sub="asr_model" value="${h(s.asr_model || '')}" placeholder="whisper-1 / FunAudioLLM/SenseVoiceSmall"></div>
+        </div>
+        <div class="field" style="display:flex;gap:8px">
+          <div style="flex:1"><label>API Key</label>
+            <input type="password" data-sub="asr_key" value="${h(s.asr_key || '')}" placeholder="留空复用上面的 Key"></div>
+          <div style="flex:1"><label>语言</label>
+            <input type="text" data-sub="asr_lang" value="${h(s.asr_lang || '')}" placeholder="留空自动（zh / en）"></div>
+        </div>
+        <div class="help">当前走：<b>${h(asrKind)}</b>。地址留空时会复用大模型那套；DeepSeek 会自动切 110 秒切片 + 16k WAV（它不给时间戳，字幕时间按字数估算）。想要精确时间轴，就单独填 OpenAI Whisper 或硅基流动 SenseVoice。</div>
+      </div>
+
+      <div class="panel">
+        <h2>③ 批量与术语</h2>
+        <div class="switch-row"><div><div class="label">新下载自动生成中文字幕</div><div class="desc">下载完成后自动进队列</div></div><button class="switch ${s.auto !== '0' ? 'on' : ''}" data-sub="auto"></button></div>
+        <div class="field"><label>每批句数 / 每批字符 / 并发</label>
+          <div style="display:flex;gap:8px">
+            <input type="number" min="4" max="60" data-sub="batch_lines" value="${h(s.batch_lines || '20')}">
+            <input type="number" min="300" max="4000" data-sub="batch_chars" value="${h(s.batch_chars || '1200')}">
+            <input type="number" min="1" max="4" data-sub="workers" value="${h(s.workers || '2')}">
+          </div>
+          <div class="help">句数越少越稳越慢；并发高更容易被限流。</div>
+        </div>
+        <div class="field"><label>术语表（一行一个：原名=译名）</label>
+          <textarea data-sub="glossary" rows="4" placeholder="原名=译名，一行一个">${h(s.glossary || '')}</textarea>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>④ 队列与日志</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+          <button class="btn sm" data-action="subtitle-retry">重试失败 / 已取消</button>
+          <button class="btn sm" data-action="subtitle-pause">暂停队列</button>
+          <button class="btn sm" data-action="subtitle-resume">继续队列</button>
+          <span class="hint" style="align-self:center">进度每 2 秒自动刷新</span>
+        </div>
+        <div id="subtitle-board"><div class="hint">读取中…</div></div>
+        <details style="margin-top:10px"><summary class="hint" style="cursor:pointer">字幕运行日志（最近 80 行）</summary>
+          <pre id="subtitle-log" style="max-height:260px;overflow:auto;font-size:11px;line-height:1.6;color:var(--dim);white-space:pre-wrap"></pre>
+        </details>
+      </div>`;
+    setTimeout(() => { loadSubtitleBoard(); }, 20);
+  }
+
+  async function renderSettingsView() {
+    await loadHealth();
+    try { state.settings = (await api(gurl('/settings'))).settings || {}; } catch (_) {}
+    const s = state.settings || {};
+    const health = state.health || {};
+    const sitePanel = state.group === 'film' ? `
+      <div class="site-panel">
+        <h2><span class="site-glyph">▷</span>欧美影视站点
+          <span class="site-pill ${s.ph_base ? 'ok' : 'warn'}">${s.ph_base ? '已配置' : '未配置'}</span>
+        </h2>
+        <p class="hint">Pornhub 风格博主页站点：#getAvatar 头像、ul/li 视频卡、viewkey 详情页、mediaDefinitions 下载直链。保存后记得点「测试连接」。</p>
+        <div class="site-row">
+          <div class="fieldbox" style="flex:1;min-width:280px">
+            <label>站点根地址</label>
+            <input type="text" data-setting="ph_base" value="${h(s.ph_base || '')}" placeholder="https://www.pornhub.com">
+          </div>
+          <button class="btn" data-action="site-check" data-source="ph">测试连接</button>
+          <button class="btn ghost" data-action="open-creators">管理演员订阅</button>
+        </div>
+        <div class="site-row" style="margin-top:10px">
+          <div class="fieldbox">
+            <label>每位博主页数上限（0 = 全部）</label>
+            <input type="number" min="0" data-setting="ph_max_pages" value="${h(s.ph_max_pages || '0')}">
+          </div>
+          <div class="fieldbox">
+            <label>自动下载最短时长（分钟）</label>
+            <input type="number" min="0" step="0.5" data-setting="ph_min_duration" value="${h(s.ph_min_duration || '1')}">
+          </div>
+          <div class="fieldbox" style="flex:1;min-width:200px">
+            <label>说明</label>
+            <div class="help" style="line-height:34px">低于该时长的影片不自动下载（默认 1 分钟，0 = 不过滤）；手动点「下载」不受限制。</div>
+          </div>
+        </div>
+        <div class="site-check" id="ph-check-result"></div>
+      </div>` : '';
+    $('#view').innerHTML = `
+      <div class="page-head"><h1>设置</h1><p>${h(groupMeta(state.group).label)} · 下载、刮削与网络（仅作用于当前分区）</p></div>
+      ${sitePanel}
+      <div class="settings-grid">
+        <div class="panel">
+          <h2>下载与刮削</h2>
+          <p class="hint">修改后对新任务生效；下载并发数重启程序后生效。这些设置按分区独立保存。</p>
+          <div class="field"><label>下载根目录</label>
+            <div style="display:flex;gap:7px">
+              <input type="text" data-setting="download_root" id="setting-root" value="${h(s.download_root || '')}" style="flex:1">
+              <button class="btn sm" data-action="browse-path">浏览</button>
+              <button class="btn sm" data-action="check-path">检测</button>
+            </div>
+            <div class="help" id="path-check">按分区独立设置下载目录：不同分区可以指向不同磁盘，分别加入 Jellyfin 媒体库。</div>
+            <div class="help">未单独设置时沿用全局默认；也可用环境变量 <code>HUANGGUO_DOWNLOAD_ROOT</code> 指定默认目录（Docker 挂载时用）。</div>
+          </div>
+          <div class="field"><label>目录模板</label><input type="text" data-setting="folder_template" value="${h(s.folder_template || '{module}/{title} ({year})')}">
+            <div class="help">可用变量：{module} {title} {year} {site_id} {actor}。电影模块自动按演员分目录（模板未写 {actor} 时插入）。修改后只影响新下载。</div>
+          </div>
+          <div class="field"><label>默认画质</label>
+            <select data-setting="quality">
+              <option value="hevc" ${s.quality === 'hevc' ? 'selected' : ''}>HEVC 原画（约 17 MB/分钟，推荐）</option>
+              <option value="h264" ${s.quality === 'h264' ? 'selected' : ''}>H264 原画（约 30–60 MB/分钟）</option>
+              <option value="720p" ${s.quality === '720p' ? 'selected' : ''}>720P 压缩（转码慢）</option>
+            </select></div>
+          <div class="field"><label>下载并发</label><input type="number" min="1" max="6" data-setting="concurrency" value="${h(s.concurrency || '2')}">
+            <div class="help">同时下载的分集数，建议 2–3。</div></div>
+          <div class="field"><label>详情扫描并发</label><input type="number" min="1" max="12" data-setting="scan_workers" value="${h(s.scan_workers || '6')}"></div>
+          <div class="field"><label>定时任务增量页数</label><input type="number" min="1" max="10" data-setting="incremental_pages" value="${h(s.incremental_pages || '1')}">
+            <div class="help">已经全量扫过的模块，定时任务每次只扫最新这么多页；没全量过的仍会全量扫一次。</div></div>
+          <div class="field"><label>请求间隔（秒）</label><input type="number" min="0" max="5" step="0.05" data-setting="request_delay" value="${h(s.request_delay || '0.15')}"></div>
+          <div class="field"><label>HTTP 代理（可选）</label><input type="text" data-setting="proxy" value="${h(s.proxy || '')}" placeholder="http://127.0.0.1:7890"></div>
+          <div class="field"><label>站点 Cookie（可选）</label><textarea data-setting="cookie" placeholder="登录后复制 Cookie，公开内容一般无需填写">${h(s.cookie || '')}</textarea></div>
+          <button class="btn pri" data-action="settings-save">保存设置</button>
+          <button class="btn ghost" data-action="open-root">打开下载目录</button>
+        </div>
+        <div>
+          <div class="panel" style="margin-bottom:14px">
+            <h2>刮削选项</h2>
+            <p class="hint">Emby / Jellyfin / Kodi 兼容。</p>
+            <div class="switch-row"><div><div class="label">写入 NFO</div><div class="desc">tvshow.nfo 与分集 nfo</div></div><button class="switch ${s.write_nfo === '1' ? 'on' : ''}" data-switch="write_nfo"></button></div>
+            <div class="switch-row"><div><div class="label">生成 fanart</div><div class="desc">模糊背景图 16:9</div></div><button class="switch ${s.write_fanart === '1' ? 'on' : ''}" data-switch="write_fanart"></button></div>
+            <div class="switch-row"><div><div class="label">完成后打「已下载」</div><div class="desc">全集完成时自动</div></div><button class="switch ${s.auto_tag_done === '1' ? 'on' : ''}" data-switch="auto_tag_done"></button></div>
+            <div class="switch-row"><div><div class="label">翻译英文标题</div><div class="desc">免费 Google 翻译，只影响展示与 NFO</div></div><button class="switch ${s.translate_titles === '1' ? 'on' : ''}" data-switch="translate_titles"></button></div>
+            <div class="field" style="margin-top:10px"><label>翻译目标语言</label>
+              <select data-setting="translate_target">
+                <option value="zh-CN" ${s.translate_target !== 'zh-TW' ? 'selected' : ''}>简体中文（zh-CN）</option>
+                <option value="zh-TW" ${s.translate_target === 'zh-TW' ? 'selected' : ''}>繁體中文（zh-TW）</option>
+              </select>
+              <div class="help">译名写入 NFO 的 &lt;title&gt;，&lt;originaltitle&gt; 保留站点原文。</div>
+            </div>
+            <div class="field" style="margin-top:10px"><label>备用翻译源（Google 被墙/被封时用）</label>
+              <input type="text" data-setting="translate_libre_url" value="${h(s.translate_libre_url || '')}" placeholder="LibreTranslate 地址，如 http://192.168.1.2:5000">
+              <input type="text" data-setting="translate_libre_key" value="${h(s.translate_libre_key || '')}" placeholder="LibreTranslate API Key（可选）">
+              <input type="text" data-setting="translate_llm_base" value="${h(s.translate_llm_base || '')}" placeholder="OpenAI 兼容地址，如 https://api.deepseek.com/v1">
+              <input type="text" data-setting="translate_llm_model" value="${h(s.translate_llm_model || '')}" placeholder="模型名，如 deepseek-chat">
+              <input type="password" data-setting="translate_llm_key" value="${h(s.translate_llm_key || '')}" placeholder="OpenAI 兼容接口 Key">
+              <div class="help">顺序：Google → LibreTranslate → OpenAI 兼容接口 → MyMemory。填任意一个即可绕开 Google 封锁；LibreTranslate 可在 NAS 上 docker 跑一个，不依赖外网。</div>
+              <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+                <button class="btn sm" data-action="translate-test">测试翻译源</button>
+                <span class="help" id="translate-test-result" style="margin:0"></span>
+              </div>
+            </div>
+            <div class="switch-row"><div><div class="label">译名同步本地文件</div><div class="desc">改名目录/视频，重建 NFO 与海报（下载根内生效）</div></div><button class="switch ${s.translate_sync_local !== '0' ? 'on' : ''}" data-switch="translate_sync_local"></button></div>
+            <button class="btn sm" data-action="translate-all">翻译全部标题</button>
+          </div>
+          <div class="panel">
+            <h2>字幕翻译</h2>
+            <p class="hint">抽内嵌字幕 / 语音识别 → 大模型译中文 → 只保留 <code>.zh.srt</code>。配置、队列、进度和日志都已独立成页面。</p>
+            <button class="btn" data-action="open-subtitles">打开字幕翻译 →</button>
+          </div>
+          <div class="panel">
+            <h2>运行状态</h2>
+            <div class="health-list">
+              <div class="health-item"><span>ffmpeg</span><b style="color:${health.ffmpeg ? 'var(--ok)' : 'var(--accent)'}">${health.ffmpeg ? '已就绪' : '未找到'}</b></div>
+              <div class="health-item"><span>下载线程</span><b>${health.workers || 0} 路</b></div>
+              <div class="health-item"><span>磁盘剩余</span><b>${fmtBytes(health.disk_free || 0)}</b></div>
+              <div class="health-item"><span>媒体库占用</span><b>${fmtBytes((state.stats && state.stats.storage_bytes) || 0)}</b></div>
+              <div class="health-item"><span>服务版本</span><b>${h(health.version || '1.11.1')}</b></div>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+              <button class="btn sm" data-action="view-logs">查看运行日志</button>
+              ${state.group === 'film'
+                ? '<span class="hint" style="align-self:center">欧美站连接测试在上方「欧美影视站点」面板</span>'
+                : `<button class="btn sm" data-action="site-check" data-source="huangguo">测试黄果</button>
+                   <button class="btn sm" data-action="site-check" data-source="yeguo">测试野果</button>`}
+            </div>
+            <div class="hint" id="site-check-result"></div>
+          </div>
+          <div class="panel" style="margin-top:14px">
+            <h2>媒体维护</h2>
+            <p class="hint">按当前命名规则重建已下载内容的目录/视频文件名、NFO 与海报（改译名后用它把本地文件同步成中文名）。</p>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn sm" data-action="local-sync">同步本地译名（只处理未同步的）</button>
+              <button class="btn sm" data-action="image-repair">扫描补全缺失图片（重新采集）</button>
+              <button class="btn sm" data-action="nfo-rebuild">重建 NFO/海报 + 同步改名（全部）</button>
+              <button class="btn sm" data-action="art-refresh">刷新 fanart/thumb（同 poster）</button>
+              <button class="btn sm" data-action="all-covers">补全全部已下载集封面</button>
+            </div>
+            <div class="hint" id="local-sync-status"></div>
+            <div class="hint" id="image-repair-status"></div>
+            <div class="hint" id="nfo-rebuild-status"></div>
+            <div class="hint" id="art-refresh-status"></div>
+          </div>
+          <div class="panel" style="margin-top:14px;color:var(--dim);font-size:11px;line-height:1.8">
+            本地采集器，仅用于个人媒体库整理。请遵守站点条款与当地法律法规，不要公开传播下载内容。
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // 字幕队列面板：概要 + 任务列表 + 日志，字幕页停留期间每 2 秒刷新
+  let subtitleTimer = null;
+  const SUB_STATE_LABEL = {
+    queued: '排队', running: '进行中', done: '完成', failed: '失败',
+    canceled: '已取消', skipped: '跳过',
+  };
+
+  function subtitlePayload() {
+    const payload = {};
+    $$('[data-sub]').forEach((el) => {
+      if (el.dataset.sub === 'auto') return;
+      payload['sub_' + el.dataset.sub] = el.value;
+    });
+    const auto = $('[data-sub="auto"]');
+    if (auto) payload.sub_auto = auto.classList.contains('on') ? '1' : '0';
+    return payload;
+  }
+
+  function subtitleJobRow(job) {
+    const label = SUB_STATE_LABEL[job.state] || job.state;
+    const color = job.state === 'done' ? 'var(--ok)'
+      : job.state === 'failed' ? 'var(--accent)'
+      : job.state === 'running' ? 'var(--pri)' : 'var(--dim)';
+    const total = Number(job.total_cues || 0);
+    const done = Number(job.done_cues || 0);
+    const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const title = job.drama_title || `#${job.drama_id}`;
+    const cancel = ['queued', 'running'].includes(job.state)
+      ? `<button class="btn sm ghost" data-action="subtitle-cancel" data-id="${job.id}">取消</button>` : '';
+    return `<div style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;gap:8px;align-items:center">
+        <b style="color:var(--fg);font-weight:500;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h(title)} <span style="color:var(--dim)">第 ${job.ep} 集</span></b>
+        <span style="color:${color};font-size:11px">${h(label)}</span>${cancel}
+      </div>
+      <div style="height:4px;background:var(--line);border-radius:2px;margin:6px 0 4px;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:${color};transition:width .3s"></div>
+      </div>
+      <div class="hint" style="margin:0">${h(job.message || '')}${job.error ? ` · ${h(String(job.error).slice(0, 120))}` : ''}</div>
+    </div>`;
+  }
+
+  async function loadSubtitleBoard() {
+    const board = $('#subtitle-board');
+    if (!board) { if (subtitleTimer) { clearInterval(subtitleTimer); subtitleTimer = null; } return; }
+    try {
+      const res = await api(gurl('/subtitles'));
+      const st = res.subtitles || {};
+      const counts = st.counts || {};
+      const summary = $('#subtitle-summary');
+      if (summary) {
+        summary.innerHTML = `
+          <span>待处理 <b>${counts.queued || 0}</b></span>
+          <span class="${counts.running ? 'ok' : ''}">进行中 <b>${counts.running || 0}</b></span>
+          <span>完成 <b>${counts.done || 0}</b></span>
+          <span class="${counts.failed ? 'warn' : ''}">失败 <b>${counts.failed || 0}</b></span>
+          <span>未生成 <b>${res.pending || 0}</b></span>
+          <span>大模型 <b style="color:${st.llm ? 'var(--ok)' : 'var(--accent)'}">${st.llm ? '已配置' : '未配置'}</b></span>
+          <span>语音识别 <b style="color:${st.asr ? 'var(--ok)' : 'var(--dim)'}">${st.asr ? '已配置' : '未配置'}</b></span>
+          ${st.paused ? `<span class="warn">已暂停：${h(st.paused_reason || '')}</span>` : ''}`;
+      }
+      const jobs = res.jobs || [];
+      board.innerHTML = jobs.length
+        ? jobs.slice(0, 30).map(subtitleJobRow).join('')
+        : '<div class="hint">还没有字幕任务。点上面「生成全部缺失字幕」，或到影片详情里单独生成。</div>';
+      try {
+        const log = await api(gurl('/subtitles/logs?lines=80'));
+        const pre = $('#subtitle-log');
+        if (pre) pre.textContent = (log.lines || []).join('\n') || '（暂无字幕日志）';
+      } catch (_) {}
+    } catch (err) {
+      board.innerHTML = `<div class="hint">读取失败：${h(err.message)}</div>`;
+    }
+    if (subtitleTimer) clearInterval(subtitleTimer);
+    subtitleTimer = setInterval(() => {
+      if (!$('#subtitle-board')) { clearInterval(subtitleTimer); subtitleTimer = null; return; }
+      loadSubtitleBoard();
+    }, 2000);
+  }
+
+  // ------------------------------------------------------------------ modals
+  const modalStack = [];
+
+  function openModal(inner, opts = {}) {
+    const mask = document.createElement('div');
+    mask.className = 'mask';
+    mask.innerHTML = `<div class="modal ${opts.wide ? 'wide' : ''} ${opts.className || ''}">${inner}</div>`;
+    document.getElementById('modal-root').appendChild(mask);
+    document.body.classList.add('modal-open');
+    const close = () => {
+      if (opts.onClose) { try { opts.onClose(); } catch (_) {} }
+      mask.remove();
+      const index = modalStack.indexOf(close);
+      if (index >= 0) modalStack.splice(index, 1);
+      if (!modalStack.length) document.body.classList.remove('modal-open');
+    };
+    modalStack.push(close);
+    mask.addEventListener('click', (event) => { if (event.target === mask) close(); });
+    $$('[data-close]', mask).forEach((btn) => btn.addEventListener('click', close));
+    return { mask, close, q: (sel) => mask.querySelector(sel) };
+  }
+
+  function modalHead(title) {
+    return `<div class="mhead"><h2>${h(title)}</h2></div><button class="close" data-close>×</button>`;
+  }
+
+  function openFolderPicker() {
+    const input = $('#setting-root');
+    const modal = openModal(`
+      ${modalHead('选择下载目录')}
+      <div class="mbody">
+        <div class="picker-tools">
+          <button class="btn sm" id="picker-up">↑ 上一级</button>
+          <span class="picker-current" id="picker-current"></span>
+        </div>
+        <div class="picker-drives" id="picker-drives"></div>
+        <div class="picker-list" id="picker-list"></div>
+        <div class="picker-new">
+          <input id="picker-new-name" type="text" placeholder="在当前目录新建文件夹">
+          <button class="btn sm" id="picker-new-btn">新建</button>
+        </div>
+        <div class="sc-sub" id="picker-info"></div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="picker-select">选择此目录</button></div>
+    `, { wide: true });
+
+    let current = '';
+    let parent = '';
+    let data = null;
+
+    function render() {
+      if (!data) return;
+      current = data.current;
+      parent = data.parent;
+      modal.q('#picker-current').textContent = current;
+      modal.q('#picker-up').disabled = !parent;
+      modal.q('#picker-drives').innerHTML = (data.drives || []).map((drive) =>
+        `<button class="picker-drive" data-path="${h(drive)}">${h(drive)}</button>`).join('');
+      modal.q('#picker-list').innerHTML = (data.dirs || []).map((dir) => `
+        <button class="picker-item" data-path="${h(dir.path)}">
+          <span class="picker-ico">▸</span><span class="picker-name">${h(dir.name)}</span>
+          ${dir.writable ? '' : '<span class="tag">只读</span>'}
+        </button>`).join('') || '<div class="tag-empty">没有子文件夹</div>';
+      modal.q('#picker-info').textContent = data.writable ? '当前目录可写' : '当前目录不可写，请选择其他目录';
+      modal.q('#picker-select').disabled = !data.writable;
+    }
+
+    async function load(path) {
+      try {
+        data = await api(gurl('/fs/list?path=' + encodeURIComponent(path || '')));
+        render();
+      } catch (err) { toast(err.message, 'err'); }
+    }
+
+    modal.q('#picker-list').addEventListener('click', (event) => {
+      const item = event.target.closest('[data-path]');
+      if (item) load(item.dataset.path);
+    });
+    modal.q('#picker-drives').addEventListener('click', (event) => {
+      const item = event.target.closest('[data-path]');
+      if (item) load(item.dataset.path);
+    });
+    modal.q('#picker-up').addEventListener('click', () => { if (parent) load(parent); });
+    modal.q('#picker-new-btn').addEventListener('click', async () => {
+      const name = modal.q('#picker-new-name').value.trim();
+      if (!name) { toast('请输入文件夹名', 'err'); return; }
+      try {
+        const res = await api('/fs/mkdir', { method: 'POST', body: { parent: current, name } });
+        modal.q('#picker-new-name').value = '';
+        toast('文件夹已创建', 'ok');
+        load(res.path);
+      } catch (err) { toast(err.message, 'err'); }
+    });
+    modal.q('#picker-select').addEventListener('click', async () => {
+      if (!data) return;
+      if (input) input.value = data.current;
+      try {
+        const res = await api('/settings/check-path', { method: 'POST', body: { path: data.current } });
+        const message = $('#path-check');
+        if (message) message.innerHTML = `目录可用：<code>${h(res.path)}</code> · 剩余 ${fmtBytes(res.free || 0)}`;
+      } catch (err) { toast(err.message, 'err'); }
+      modal.close();
+      toast('已选择下载目录，记得点「保存设置」', 'ok');
+    });
+    load(input ? input.value : '');
+  }
+
+  async function openScanModal() {
+    const group = groupMeta(state.group);
+    const mods = modulesOfGroup(state.group);
+    if (!mods.length) {
+      toast(`「${group.label}」还没有接入站点，先注册一个模块`, 'err');
+      return;
+    }
+    const isFilm = state.group === 'film';
+    const byModule = (state.stats && state.stats.by_module) || {};
+    let creators = (state.creators || []).filter((c) => c.enabled);
+    if (isFilm && !(state.creators || []).length) {
+      try {
+        const res = await api(gurl('/creator-subs'));
+        state.creators = res.items || [];
+        creators = state.creators.filter((c) => c.enabled);
+      } catch (_) {}
+    }
+    const moduleCards = mods.map((m) => `
+      <label class="check-card"><input type="checkbox" value="${m.key}" class="scan-module" checked>
+        <span class="ic">${h(m.icon || '▶')}</span><span class="name">${h(m.label)}</span>
+        <span class="desc">${byModule[m.key] || 0} 部</span></label>`).join('');
+    const head = isFilm
+      ? `<div class="scan-head">
+          <div class="glyph">▷</div>
+          <div class="tt"><b>${h(group.label)}</b><span>${creators.length ? `将采集 ${creators.length} 位启用的博主` : '还没有启用的博主'}</span></div>
+          <span class="scan-pill ${creators.length ? '' : 'warn'}">${creators.length ? '按演员订阅采集' : '先添加博主'}</span>
+        </div>`
+      : `<div class="scan-head">
+          <div class="glyph">▶</div>
+          <div class="tt"><b>${h(group.label)}</b><span>将采集 ${mods.length} 个模块的站点列表</span></div>
+          <span class="scan-pill">按模块列表采集</span>
+        </div>`;
+    const note = isFilm
+      ? `${creators.length
+          ? '每个启用的博主会遍历其全部翻页（受页数上限约束），新影片自动入库；订阅开了自动下载的直接加入队列，影片单独刮削为 Emby 电影。'
+          : '欧美影视按「演员订阅」采集：先到「演员订阅」添加博主（粘贴博主页地址），再回来开始采集。'}`
+      : '黄果每个模块扫「最近更新 / 当前热播 / 精选推荐」，野果扫探索列表（约 75 页 / 1500 部）。同名剧只保留集数最多的版本。首次全量约 5–12 分钟。';
+    const modal = openModal(`
+      ${modalHead('采集站点内容')}
+      <div class="mbody">
+        ${head}
+        <div class="scan-options">${moduleCards}</div>
+        <div class="field"><label>采集页数（留空 = 全部）</label><input type="number" id="scan-pages" min="1" placeholder="例如 3，只采前 3 页"></div>
+        <label class="checkbox-line" style="margin-bottom:7px"><input type="checkbox" id="scan-details" checked> 同步每部剧的详情与分集（下载必需）</label>
+        <label class="checkbox-line" style="margin-bottom:12px"><input type="checkbox" id="scan-refresh"> 强制刷新已有详情</label>
+        <div class="scan-note">${note}</div>
+      </div>
+      <div class="mfoot">${isFilm && !creators.length ? '<button class="btn pri" data-action="creator-add">去添加博主</button><button class="btn ghost" data-close>取消</button>' : '<button class="btn ghost" data-close>取消</button><button class="btn pri" id="scan-start">开始采集</button>'}</div>
+    `);
+    const startBtn = modal.q('#scan-start');
+    if (!startBtn) return;
+    startBtn.addEventListener('click', async () => {
+      const modules = $$('.scan-module', modal.mask).filter((el) => el.checked).map((el) => el.value);
+      if (!modules.length) { toast('至少选择一个模块', 'err'); return; }
+      const pages = modal.q('#scan-pages').value.trim();
+      startBtn.disabled = true;
+      try {
+        const res = await api('/scan', { method: 'POST', body: {
+          modules, group: state.group, pages: pages ? Number(pages) : null,
+          details: modal.q('#scan-details').checked,
+          refresh: modal.q('#scan-refresh').checked,
+        } });
+        modal.close();
+        toast(res.message || '已开始采集', 'ok');
+        state.lastScanState = 'running';
+        refreshActivity();
+      } catch (err) {
+        startBtn.disabled = false;
+        toast(err.message, 'err');
+      }
+    });
+  }
+
+  function openFilterModal() {
+    const draft = {
+      module: state.module, status: state.status, tag: state.tag,
+      siteTag: state.siteTag, scoreMin: state.scoreMin, year: state.year,
+    };
+    const status = (state.stats && state.stats.status) || {};
+    const byModule = (state.stats && state.stats.by_module) || {};
+    const years = (state.stats && state.stats.years) || [];
+    const scores = [[0, '不限'], [8, '8.0+'], [8.5, '8.5+'], [9, '9.0+']];
+    const siteTags = (state.stats && state.stats.site_tags) || [];
+    const tagCloud = (state.tags || []).slice().sort((a, b) => (b.count || 0) - (a.count || 0));
+    const modal = openModal(`
+      <div class="fmodal">
+        <div class="fhead"><h3>筛选</h3></div>
+        <div class="fbody">
+          <div class="fgroup"><div class="gh">模块</div><div class="fchips">
+            <button class="gb ${draft.module === 'all' ? 'on' : ''}" data-fk="module" data-fv="all">全部 <i>${state.stats.total || 0}</i></button>
+            ${modulesOfGroup(state.group).map((m) => `<button class="gb ${draft.module === m.key ? 'on' : ''}" data-fk="module" data-fv="${m.key}">${m.label} <i>${byModule[m.key] || 0}</i></button>`).join('')}
+          </div></div>
+          <div class="fgroup"><div class="gh">状态</div><div class="fchips">
+            ${STATUSES.map((s) => `<button class="gb ${draft.status === s.key ? 'on' : ''}" data-fk="status" data-fv="${s.key}">${s.label} <i>${status[s.key] || 0}</i></button>`).join('')}
+          </div></div>
+          <div class="fgroup"><div class="gh">评分</div><div class="fchips">
+            ${scores.map(([v, label]) => `<button class="gb ${Number(draft.scoreMin) === v ? 'on' : ''}" data-fk="scoreMin" data-fv="${v}">${label}</button>`).join('')}
+          </div></div>
+          ${years.length ? `<div class="fgroup"><div class="gh">年份</div><div class="fchips">
+            <button class="gb ${!draft.year ? 'on' : ''}" data-fk="year" data-fv="0">全部</button>
+            ${years.map((y) => `<button class="gb ${Number(draft.year) === y.year ? 'on' : ''}" data-fk="year" data-fv="${y.year}">${y.year} <i>${y.count}</i></button>`).join('')}
+          </div></div>` : ''}
+          ${siteTags.length ? `<div class="fgroup"><div class="gh">题材</div><div class="fchips">
+            <button class="gb ${!draft.siteTag ? 'on' : ''}" data-fk="siteTag" data-fv="">全部</button>
+            ${siteTags.map((t) => `<button class="gb ${draft.siteTag === t.name ? 'on' : ''}" data-fk="siteTag" data-fv="${h(t.name)}">${h(t.name)} <i>${t.count}</i></button>`).join('')}
+          </div></div>` : ''}
+          <div class="fgroup"><div class="gh">自建标签</div><div class="fchips">
+            <button class="gb ${!draft.tag ? 'on' : ''}" data-fk="tag" data-fv="">全部</button>
+            ${tagCloud.length ? tagCloud.map((t) => `<button class="gb ${draft.tag === t.name ? 'on' : ''}" data-fk="tag" data-fv="${h(t.name)}">${h(t.name)} <i>${t.count}</i></button>`).join('') : '<span style="color:var(--dim);font-size:11px;padding:5px 2px">还没有自建标签，可在「标签管理」创建</span>'}
+          </div></div>
+        </div>
+        <div class="ffoot">
+          <span class="n">已选 <b id="f-count">0</b> 个条件</span>
+          <button class="btn sm ghost" id="f-clear">清除筛选</button>
+          <button class="btn sm pri" id="f-apply">显示结果</button>
+        </div>
+      </div>
+      <button class="close" data-close>×</button>
+    `, { wide: true });
+
+    const draftCount = () => [draft.module !== 'all', draft.status !== 'all', !!draft.tag, !!draft.siteTag, !!draft.scoreMin, !!draft.year].filter(Boolean).length;
+    const refreshDraftCount = () => {
+      const el = modal.q('#f-count');
+      if (el) el.textContent = draftCount();
+    };
+    refreshDraftCount();
+
+    $$('.gb', modal.mask).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.fk;
+        const value = btn.dataset.fv;
+        const group = btn.parentElement;
+        $$('.gb', group).forEach((b) => b.classList.remove('on'));
+        btn.classList.add('on');
+        draft[key] = ['scoreMin', 'year'].includes(key) ? Number(value) : value;
+        refreshDraftCount();
+      });
+    });
+    modal.q('#f-clear').addEventListener('click', () => {
+      state.module = 'all'; state.status = 'all'; state.tag = ''; state.siteTag = '';
+      state.scoreMin = 0; state.year = 0; state.q = '';
+      $('#search-input').value = '';
+      $('#search-wrap').classList.remove('has');
+      modal.close();
+      if (state.route.name === 'module') navigate('/library'); else applyFilters();
+    });
+    modal.q('#f-apply').addEventListener('click', () => {
+      state.module = draft.module;
+      state.status = draft.status;
+      state.tag = draft.tag;
+      state.siteTag = draft.siteTag;
+      state.scoreMin = draft.scoreMin;
+      state.year = draft.year;
+      modal.close();
+      if (state.module !== 'all') {
+        if (state.route.name === 'module' && state.route.module === state.module) applyFilters();
+        else navigate(`/module/${state.module}`);
+      } else if (state.route.name === 'module') {
+        navigate('/library');
+      } else {
+        applyFilters();
+      }
+    });
+  }
+
+  async function openBatchSubscribeDialog(ids, mode = 'subscribe') {
+    ids = ids.map(Number).filter(Boolean);
+    if (!ids.length) return;
+    if (mode === 'unsubscribe') {
+      if (!confirm(`取消这 ${ids.length} 部剧的订阅？已下载文件不会删除。`)) return;
+      try {
+        const res = await api('/dramas/batch', { method: 'POST', body: { ids, action: 'unsubscribe', group: state.group } });
+        toast(res.message || '已取消订阅', 'ok');
+        state.selected.clear();
+        await loadStats();
+        render();
+      } catch (err) { toast(err.message, 'err'); }
+      return;
+    }
+    const modal = openModal(`
+      ${modalHead(`批量订阅 ${ids.length} 部剧`)}
+      <div class="mbody">
+        <div class="field"><label>订阅画质</label>
+          <div class="quality-list">
+            ${['hevc', 'h264', '720p'].map((key) => `<label class="quality-opt">
+              <input type="radio" name="sub-quality" value="${key}" ${state.quality === key ? 'checked' : ''}>
+              <span class="q">${QUALITY_LABEL[key]}</span>
+            </label>`).join('')}
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px">
+          <label class="checkbox-line"><input type="checkbox" id="sub-auto" checked> 扫库发现新集时自动下载</label>
+          <label class="checkbox-line"><input type="checkbox" id="sub-now"> 订阅后立即补下已有分集（会同步详情并加入下载队列）</label>
+        </div>
+        <div class="scan-note" style="margin-top:12px">只影响新订阅；之前已订阅的剧会更新为本次画质/自动下载设置。</div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="sub-confirm">确认订阅</button></div>
+    `, { wide: true });
+    modal.q('#sub-confirm').addEventListener('click', async () => {
+      const quality = modal.q('input[name="sub-quality"]:checked').value;
+      state.quality = quality;
+      localStorage.setItem('hg_quality', quality);
+      modal.q('#sub-confirm').disabled = true;
+      try {
+        const res = await api('/dramas/batch', {
+          method: 'POST',
+          body: {
+            ids, action: 'subscribe', quality, group: state.group,
+            auto_download: modal.q('#sub-auto').checked,
+            download_now: modal.q('#sub-now').checked,
+          },
+        });
+        modal.close();
+        toast(res.message || '已订阅', 'ok');
+        state.selected.clear();
+        await loadStats();
+        refreshActivity();
+        render();
+      } catch (err) {
+        modal.q('#sub-confirm').disabled = false;
+        toast(err.message, 'err');
+      }
+    });
+  }
+
+  async function openDownloadDialog(ids, scope = 'all', eps = [], force = false) {
+    ids = ids.map(Number).filter(Boolean);
+    if (!ids.length) return;
+    let detail = null;
+    let count = 0;
+    let duration = 0;
+    let title = '';
+    if (ids.length === 1) {
+      try {
+        detail = (await api(`/dramas/${ids[0]}`)).drama;
+        if (!(detail.episodes || []).length || (detail.episodes || []).length < (detail.total_ep || 0)) {
+          detail = (await api(`/dramas/${ids[0]}/scan`, { method: 'POST' })).drama;
+        }
+        let list = detail.episodes || [];
+        if (!force) list = list.filter((e) => e.state !== 'done');
+        if (scope === 'eps') list = list.filter((e) => eps.includes(e.ep));
+        count = list.length;
+        duration = list.reduce((sum, e) => sum + (Number(e.duration) || 0), 0) || count * 480;
+        title = detail.title;
+        if (!count) { toast(force ? '没有可重下的分集' : '没有需要下载的分集', 'err'); return; }
+      } catch (err) { toast(err.message, 'err'); return; }
+    } else {
+      for (const id of ids) {
+        const item = state.items.find((i) => i.id === id);
+        if (item) {
+          const total = item.total_ep || 0;
+          const done = item.done_ep || 0;
+          count += force ? Math.max(1, total) : (total > 0 ? Math.max(0, total - done) : 1);
+        } else {
+          count += 6;
+        }
+      }
+      if (!count) { toast('所选剧集都已下载完成', 'err'); return; }
+      duration = count * 480;
+      title = `${ids.length} 部剧集`;
+    }
+    const estimate = {};
+    Object.entries(QUALITY_MBPS).forEach(([key, mbps]) => { estimate[key] = duration * mbps * 1e6 / 8; });
+    const free = (state.health && state.health.disk_free) || 0;
+    const modal = openModal(`
+      ${modalHead('确认下载')}
+      <div class="mbody">
+        <div class="dl-summary">
+          ${detail ? `<img src="${h(detail.cover || '')}" alt="" onerror="this.style.visibility='hidden'">` : ''}
+          <div><div class="t">${h(title)}</div><div class="s">共 ${count} 集 · 预计时长 ${Math.round(duration / 60)} 分钟</div></div>
+        </div>
+        <div class="quality-list">
+          ${['hevc', 'h264', '720p'].map((key) => `<label class="quality-opt">
+            <input type="radio" name="dl-quality" value="${key}" ${state.quality === key ? 'checked' : ''}>
+            <span class="q">${QUALITY_LABEL[key]}</span>
+            <span class="size">约 ${fmtBytes(estimate[key])}</span>
+          </label>`).join('')}
+        </div>
+        ${free && estimate.hevc > free ? `<div class="scan-note" style="margin-top:12px;border-color:rgba(255,92,122,.35);color:#ff9b9e">磁盘剩余 ${fmtBytes(free)}，当前体积可能放不下，请先清理空间。</div>` : ''}
+        ${force ? `<div class="scan-note" style="margin-top:12px;border-color:rgba(255,180,92,.4);color:#ffc47a">重新下载：会覆盖同名的已下载文件，完成后重写该集的 NFO 与缩略图。</div>` : ''}
+        <div class="scan-note" style="margin-top:12px">后台下载，可在「下载队列」看进度；完成后自动写入 NFO/海报。</div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="dl-confirm">${force ? '开始重新下载' : '开始下载'}</button></div>
+    `);
+    modal.q('#dl-confirm').addEventListener('click', async () => {
+      const quality = modal.q('input[name="dl-quality"]:checked').value;
+      state.quality = quality;
+      localStorage.setItem('hg_quality', quality);
+      modal.q('#dl-confirm').disabled = true;
+      try {
+        let res;
+        if (ids.length === 1) {
+          res = await api(`/dramas/${ids[0]}/download`, { method: 'POST', body: { scope, eps, quality, force } });
+        } else {
+          res = await api('/dramas/batch', { method: 'POST', body: { ids, action: scope === 'new' ? 'download_new' : 'download', quality, group: state.group, force } });
+        }
+        modal.close();
+        toast(res.message || '已加入下载队列', 'ok');
+        refreshActivity();
+        if (state.route.name === 'drama') loadDetail(state.route.id);
+      } catch (err) {
+        modal.q('#dl-confirm').disabled = false;
+        toast(err.message, 'err');
+      }
+    });
+  }
+
+  async function openTagDialog(ids) {
+    ids = ids.map(Number).filter(Boolean);
+    if (!ids.length) return;
+    await loadTags();
+    let current = new Set();
+    if (ids.length === 1 && state.detail && state.detail.id === ids[0]) {
+      current = new Set((state.detail.tags || []).filter((t) => t.kind !== 'system').map((t) => t.name));
+    }
+    const available = state.tags.filter((t) => t.kind !== 'system');
+    const modal = openModal(`
+      ${modalHead('编辑标签')}
+      <div class="mbody">
+        <p class="hint" style="color:var(--dim);font-size:11.5px;margin:0 0 12px">点击标签切换选中；输入新名称会同时创建。</p>
+        <div class="fchips" id="tag-picker" style="margin-bottom:14px">
+          ${available.length ? available.map((t) => `<button class="gb ${current.has(t.name) ? 'on' : ''}" data-tag="${h(t.name)}">${h(t.name)} <i>${t.count}</i></button>`).join('') : '<span style="color:var(--dim);font-size:11.5px">暂无标签</span>'}
+        </div>
+        <div class="field"><label>新标签（逗号分隔）</label><input type="text" id="tag-new" placeholder="例如：精品, 待二刷"></div>
+      </div>
+      <div class="mfoot"><button class="btn ghost" data-close>取消</button><button class="btn pri" id="tag-save">保存</button></div>
+    `);
+    $$('[data-tag]', modal.mask).forEach((chip) => chip.addEventListener('click', () => chip.classList.toggle('on')));
+    modal.q('#tag-save').addEventListener('click', async () => {
+      const picked = $$('[data-tag]', modal.mask).filter((el) => el.classList.contains('on')).map((el) => el.dataset.tag);
+      const fresh = modal.q('#tag-new').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      const add = [...new Set([...picked, ...fresh])];
+      const remove = [...current].filter((name) => !picked.includes(name));
+      try {
+        for (const id of ids) await api(`/dramas/${id}/tags`, { method: 'POST', body: { add, remove } });
+        modal.close();
+        toast('标签已更新', 'ok');
+        await loadTags();
+        if (state.route.name === 'drama') loadDetail(state.route.id);
+        else if (state.route.name === 'tags') renderTagsView();
+      } catch (err) { toast(err.message, 'err'); }
+    });
+  }
+
+  async function openPlayer(dramaId, startEp) {
+    let detail = state.detail;
+    if (!detail || detail.id !== dramaId) {
+      try { detail = (await api(`/dramas/${dramaId}`)).drama; } catch (err) { toast(err.message, 'err'); return; }
+    }
+    const episodes = detail.episodes || [];
+    if (!episodes.length) { toast('还没有分集数据，请先同步详情', 'err'); return; }
+    const epNumbers = episodes.map((e) => e.ep);
+    let current = epNumbers.includes(Number(startEp)) ? Number(startEp) : epNumbers[0];
+    let hls = null;
+    const modal = openModal(`
+      <div class="mhead" style="display:flex;align-items:center;justify-content:space-between;padding:14px 18px 6px"><h2 style="font-size:14px">${h(detail.title)}</h2></div>
+      <button class="close" data-close>×</button>
+      <div class="mbody" style="padding-top:6px">
+        <div class="player-stage"><video id="player-video" controls playsinline></video><div class="player-loading" id="player-loading">正在加载…</div></div>
+        <div class="player-bar"><div><div class="title" id="player-title"></div><div class="sub" id="player-sub"></div></div>
+          <div class="player-nav"><button class="btn sm" id="player-prev">上一集</button><button class="btn sm" id="player-next">下一集</button></div></div>
+        <div class="player-eps" id="player-eps">${episodes.map((ep) => `<button data-ep="${ep.ep}" class="${ep.ep === current ? 'active' : ''}">${ep.ep}</button>`).join('')}</div>
+      </div>
+    `, { wide: true, className: 'player-modal', onClose: () => { if (hls) hls.destroy(); } });
+    const video = modal.q('#player-video');
+    const loading = modal.q('#player-loading');
+    const titleEl = modal.q('#player-title');
+    const subEl = modal.q('#player-sub');
+
+    function load(ep) {
+      current = ep;
+      loading.style.display = 'grid';
+      loading.textContent = '正在加载…';
+      titleEl.textContent = `第 ${ep} 集`;
+      subEl.textContent = `共 ${detail.total_ep || episodes.length} 集 · ${QUALITY_LABEL[state.quality] || ''}`;
+      $$('#player-eps button', modal.mask).forEach((btn) => btn.classList.toggle('active', Number(btn.dataset.ep) === ep));
+      if (hls) { hls.destroy(); hls = null; }
+      video.removeAttribute('src');
+      video.load();
+      const src = `/api/watch/${dramaId}/${ep}`;
+      if (window.Hls && window.Hls.isSupported()) {
+        hls = new window.Hls({ maxBufferLength: 40, enableWorker: true });
+        hls.loadSource(src);
+        hls.attachMedia(video);
+        hls.on(window.Hls.Events.MANIFEST_PARSED, () => { loading.style.display = 'none'; video.play().catch(() => {}); });
+        hls.on(window.Hls.Events.ERROR, (_event, data) => {
+          if (data.fatal) {
+            loading.style.display = 'grid';
+            loading.textContent = data.type === window.Hls.ErrorTypes.NETWORK_ERROR ? '播放失败：视频源不可用' : '播放失败：' + data.details;
+          }
+        });
+      } else {
+        video.src = src;
+        video.play().catch(() => {});
+        loading.style.display = 'none';
+      }
+    }
+
+    modal.q('#player-prev').addEventListener('click', () => {
+      const i = epNumbers.indexOf(current);
+      if (i > 0) load(epNumbers[i - 1]);
+    });
+    modal.q('#player-next').addEventListener('click', () => {
+      const i = epNumbers.indexOf(current);
+      if (i >= 0 && i < epNumbers.length - 1) load(epNumbers[i + 1]);
+    });
+    modal.q('#player-eps').addEventListener('click', (event) => {
+      const btn = event.target.closest('button[data-ep]');
+      if (btn) load(Number(btn.dataset.ep));
+    });
+    load(current);
+  }
+
+  // ------------------------------------------------------------------ filters
+  function applyFilters() {
+    state.page = 1;
+    state.selected.clear();
+    state.filteredIds = [];
+    updateBatchBar();
+    updateHeader();
+    updateSidebarCounts();
+    closeMobileSidebar();
+    if (!['library', 'module'].includes(state.route.name)) {
+      navigate('/library');
+    } else {
+      loadLibrary();
+    }
+  }
+
+  function clearFilter(kind) {
+    if (kind === 'module') { state.module = 'all'; navigate('/library'); return; }
+    if (kind === 'status') state.status = 'all';
+    if (kind === 'tag') state.tag = '';
+    if (kind === 'siteTag') state.siteTag = '';
+    if (kind === 'score') state.scoreMin = 0;
+    if (kind === 'year') state.year = 0;
+    if (kind === 'actor') state.actor = '';
+    if (kind === 'q') { state.q = ''; $('#search-input').value = ''; $('#search-wrap').classList.remove('has'); }
+    applyFilters();
+  }
+
+  function clearAllFilters() {
+    state.module = 'all'; state.status = 'all'; state.tag = ''; state.siteTag = ''; state.scoreMin = 0; state.year = 0; state.q = ''; state.actor = '';
+    $('#search-input').value = '';
+    $('#search-wrap').classList.remove('has');
+    if (state.route.name !== 'library') navigate('/library');
+    else applyFilters();
+  }
+
+  // ------------------------------------------------------------------ actions
+  // 批量翻译在后台线程跑：轮询期间把进度推给顶部横幅，结束后由横幅弹出结果
+  async function watchTranslateJob() {
+    for (let i = 0; i < 300; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      let job = null;
+      try { job = (await api(gurl('/translate'))).translate; } catch (_) { return; }
+      if (!job) return;
+      updateTranslateBanner(job);
+      if (job.state !== 'running') return;
+    }
+  }
+
+  async function handleAction(el) {
+    const action = el.dataset.action;
+    const id = Number(el.dataset.id || 0);
+    switch (action) {
+      case 'open-scan': openScanModal(); break;
+      case 'open-filter': openFilterModal(); break;
+      case 'open-hub': navigate('/hub'); break;
+      case 'enter-group': enterGroup(el.dataset.group); break;
+      case 'open-creators': navigate('/creators'); break;
+      case 'cancel-scan': await api('/scan/cancel', { method: 'POST' }).catch(() => {}); refreshActivity(); break;
+      case 'open-root': {
+        try { const res = await api(gurl('/open-root'), { method: 'POST' }); toast(res.message || '已打开下载目录', 'ok'); }
+        catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'reload': render(); break;
+      case 'go-library': navigate('/library'); break;
+      case 'manage-tags': navigate('/tags'); break;
+      case 'set-module': {
+        const mod = el.dataset.module;
+        state.module = mod; state.page = 1;
+        state.selected.clear(); state.filteredIds = []; updateBatchBar();
+        if (mod === 'all') {
+          if (state.route.name === 'library') loadLibrary(); else navigate('/library');
+        } else if (state.route.name === 'module' && state.route.module === mod) {
+          loadLibrary();
+        } else {
+          navigate(`/module/${mod}`);
+        }
+        break;
+      }
+      case 'set-status':
+        state.status = el.dataset.status;
+        applyFilters();
+        break;
+      case 'set-tag':
+        state.tag = el.dataset.tag;
+        state.siteTag = '';
+        applyFilters();
+        break;
+      case 'set-site-tag':
+        state.siteTag = el.dataset.siteTag;
+        state.tag = '';
+        applyFilters();
+        break;
+      case 'clear-filter': clearFilter(el.dataset.kind); break;
+      case 'filter-actor': {
+        const name = String(el.dataset.actor || '').trim();
+        if (!name) break;
+        state.actor = /^(creator|actor):/.test(name) ? name : `actor:${name}`;
+        state.page = 1;
+        state.selected.clear(); state.filteredIds = [];
+        updateBatchBar();
+        if (state.route.name === 'library' || state.route.name === 'module') loadLibrary();
+        else navigate('/library');
+        break;
+      }
+      case 'clear-all': clearAllFilters(); break;
+      case 'toggle-unwatched':
+        state.status = state.status === 'none' ? 'all' : 'none';
+        applyFilters();
+        break;
+      case 'page':
+        state.page = Number(el.dataset.page);
+        loadLibrary();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+      case 'select-page': selectPage(); break;
+      case 'select-filtered': await selectFiltered(); break;
+      case 'toggle-select': toggleSelect(id); break;
+      case 'open-detail': navigate(`/drama/${id}`); break;
+      case 'quick-watch': openPlayer(id, 1); break;
+      case 'toggle-fav': {
+        try {
+          const res = await api(`/dramas/${id}/favorite`, { method: 'POST', body: {} });
+          const item = state.items.find((i) => i.id === id);
+          if (item) item.favorite = res.favorite ? 1 : 0;
+          el.classList.toggle('on', !!res.favorite);
+          toast(res.favorite ? '已收藏' : '已取消收藏', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'toggle-subscription': {
+        try {
+          const item = state.items.find((i) => i.id === id);
+          const enable = !(item && item.subscribed);
+          const res = await api(`/dramas/${id}/subscribe`, {
+            method: 'POST',
+            body: { enabled: enable, quality: state.quality, auto_download: true },
+          });
+          if (item) {
+            item.subscribed = enable;
+            item.sub_quality = res.quality || state.quality;
+          }
+          el.classList.toggle('on', enable);
+          el.title = enable ? '取消订阅' : '订阅追更';
+          toast(res.message || (enable ? '已订阅' : '已取消订阅'), 'ok');
+          loadStats();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'detail-subscribe': {
+        const enable = !state.detail.subscribed;
+        try {
+          const res = await api(`/dramas/${state.detail.id}/subscribe`, {
+            method: 'POST',
+            body: { enabled: enable, quality: state.quality, auto_download: true },
+          });
+          state.detail.subscribed = enable;
+          renderDetailView();
+          toast(res.message || (enable ? '已订阅' : '已取消订阅'), 'ok');
+          loadStats();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'quick-download': openDownloadDialog([id], el.dataset.scope || 'all'); break;
+      case 'quick-redownload': openDownloadDialog([id], 'all', [], true); break;
+      case 'detail-redownload': openDownloadDialog([state.detail.id], 'all', [], true); break;
+      case 'detail-redownload-selected': {
+        const eps = [...state.epSelected];
+        if (!eps.length) { toast('先选中要重下的分集', 'err'); break; }
+        openDownloadDialog([state.detail.id], 'eps', eps, true);
+        break;
+      }
+      case 'batch-download': openDownloadDialog([...state.selected], 'all'); break;
+      case 'batch-redownload': openDownloadDialog([...state.selected], 'all', [], true); break;
+      case 'batch-download-new': openDownloadDialog([...state.selected], 'new'); break;
+      case 'batch-subscribe': openBatchSubscribeDialog([...state.selected], el.dataset.mode || 'subscribe'); break;
+      case 'batch-tag': openTagDialog([...state.selected]); break;
+      case 'batch-scan': {
+        const res = await api('/dramas/batch', { method: 'POST', body: { ids: [...state.selected], action: 'scan' } }).catch((err) => ({ message: err.message }));
+        toast(res.message || '已开始同步', 'ok');
+        break;
+      }
+      case 'scan-resume': {
+        try {
+          const res = await api(`/scans/${id}/resume`, { method: 'POST' });
+          toast(res.message || '已继续扫描', 'ok');
+          refreshActivity();
+          renderScansView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'creator-add':
+        openCreatorAddModal();
+        break;
+      case 'video-add':
+        openVideoAddModal();
+        break;
+      case 'creator-scan': {
+        try {
+          const res = await api(gurl(`/creator-subs/${id}/scan`), { method: 'POST' });
+          toast(res.message || '开始采集', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'creator-probe': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl(`/creator-subs/${id}/probe?page=1`));
+          const modal = openModal(`
+            ${modalHead('博主页解析诊断')}
+            <div class="mbody">
+              <div class="scan-note" style="margin-bottom:10px">${h(res.message || '')}</div>
+              <div class="hint" style="word-break:break-all">${h(res.url || '')}</div>
+              <div class="hint">HTML ${res.html_bytes || 0} 字节 · 总页数 ${res.pages || 1}</div>
+              <div class="field" style="margin-top:10px"><label>前几条解析结果</label>
+                <div class="hint">${(res.titles || []).map((t) => h(t)).join('<br>') || '（没有解析到卡片）'}</div>
+              </div>
+            </div>
+            <div class="mfoot"><button class="btn pri" data-close>知道了</button></div>
+          `);
+          if (Number(res.parsed) < Number(res.page_viewkeys)) {
+            toast(`只解析到 ${res.parsed}/${res.page_viewkeys} 条，解析规则需要调整`, 'err');
+          } else {
+            toast(`第 1 页解析到 ${res.parsed} 条`, 'ok');
+          }
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'creator-refresh': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl(`/creator-subs/${id}/refresh`), { method: 'POST' });
+          toast(res.message || '已刷新', 'ok');
+          renderCreatorsView();
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'creator-translate': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/translate'), {
+            method: 'POST',
+            body: { group: 'film', creator_ids: [id] },
+          });
+          toast(res.message || '已开始翻译', 'ok');
+          if ((res.translate || {}).total) { state.lastTranslateState = 'running'; watchTranslateJob(); }
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'creator-translate-all': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/translate'), { method: 'POST', body: { group: 'film' } });
+          toast(res.message || '已开始翻译', 'ok');
+          if ((res.translate || {}).total) { state.lastTranslateState = 'running'; watchTranslateJob(); }
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'creator-toggle': {
+        const item = state.creators.find((c) => Number(c.id) === id);
+        try {
+          await api(gurl(`/creator-subs/${id}`), { method: 'PUT', body: { enabled: !(item && item.enabled) } });
+          toast(item && item.enabled ? '已停用订阅' : '已启用订阅', 'ok');
+          renderCreatorsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'creator-delete': {
+        const item = state.creators.find((c) => Number(c.id) === id);
+        if (!confirm(`删除「${(item && item.name) || '该博主'}」的订阅？已采集的影片不受影响。`)) break;
+        try {
+          await api(gurl(`/creator-subs/${id}`), { method: 'DELETE' });
+          toast('已删除演员订阅', 'ok');
+          renderCreatorsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'creator-download-all': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/creator-subs/download'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '已加入队列', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'dup-check': {
+        if (el.checked) state.dupSelected.add(id);
+        else state.dupSelected.delete(id);
+        syncDupSelection();
+        break;
+      }
+      case 'dup-select-all':
+        state.dupSelected = new Set(allDuplicateItems().map((item) => item.id));
+        syncDupSelection();
+        break;
+      case 'dup-select-hidden':
+        state.dupSelected = new Set(allDuplicateItems().filter((item) => item.is_duplicate).map((item) => item.id));
+        syncDupSelection();
+        break;
+      case 'dup-select-clear':
+        state.dupSelected.clear();
+        syncDupSelection();
+        break;
+      case 'dup-batch-keep':
+      case 'dup-batch-unkeep':
+      case 'dup-batch-subscribe':
+      case 'dup-batch-download': {
+        const act = el.dataset.action.replace('dup-batch-', '');
+        const ids = [...state.dupSelected];
+        if (!ids.length) { toast('先勾选版本', 'err'); break; }
+        if (act === 'download' && !confirm(`下载选中的 ${ids.length} 个版本？已下载分集会跳过。`)) break;
+        try {
+          const res = await api('/duplicates/batch', {
+            method: 'POST',
+            body: { ids, action: act, quality: state.quality, auto_download: true, group: state.group },
+          });
+          state.duplicates = res.groups || [];
+          state.dupSelected.clear();
+          toast(res.message || '批量操作完成', 'ok');
+          await loadStats();
+          refreshActivity();
+          renderDuplicatesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'dup-keep': {
+        const keep = el.dataset.keep !== '0';
+        try {
+          const res = await api(`/duplicates/${id}/keep`, { method: 'POST', body: { keep, group: state.group } });
+          state.duplicates = res.groups || [];
+          toast(keep ? '已独立保留，会作为独立剧集出现' : '已取消独立', 'ok');
+          await loadStats();
+          renderDuplicatesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'dup-subscribe': {
+        try {
+          const item = (state.duplicates || []).flatMap((g) => g.items).find((x) => Number(x.id) === id);
+          if (item && item.is_duplicate) {
+            await api(`/duplicates/${id}/keep`, { method: 'POST', body: { keep: true, group: state.group } });
+          }
+          const res = await api(`/dramas/${id}/subscribe`, {
+            method: 'POST',
+            body: { quality: state.quality, auto_download: true, download_now: false },
+          });
+          toast(res.message || '已订阅', 'ok');
+          await loadStats();
+          renderDuplicatesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'dup-download': {
+        if (!confirm('下载这个版本？已下载的分集会跳过。')) break;
+        try {
+          const item = (state.duplicates || []).flatMap((g) => g.items).find((x) => Number(x.id) === id);
+          if (item && item.is_duplicate) {
+            await api(`/duplicates/${id}/keep`, { method: 'POST', body: { keep: true, group: state.group } });
+          }
+          const res = await api(`/dramas/${id}/download`, {
+            method: 'POST',
+            body: { scope: 'all', quality: state.quality },
+          });
+          toast(res.message || '已加入下载队列', 'ok');
+          refreshActivity();
+          await loadStats();
+          renderDuplicatesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'dup-prefer': {
+        if (!confirm('设为主版本？会合并重复版本的标签和收藏，已下载文件不会删除。')) break;
+        try {
+          const res = await api(`/duplicates/${id}/prefer`, { method: 'POST', body: { merge_metadata: true, group: state.group } });
+          state.duplicates = res.groups || [];
+          toast(res.message || '已设为主版本', 'ok');
+          await loadStats();
+          renderDuplicatesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'dup-auto': {
+        try {
+          const res = await api(`/duplicates/${id}/auto`, { method: 'POST', body: { group: state.group } });
+          state.duplicates = res.groups || [];
+          toast(res.message || '已恢复自动选择', 'ok');
+          await loadStats();
+          renderDuplicatesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'batch-fav': {
+        const value = Number(el.dataset.value ?? 1);
+        const res = await api('/dramas/batch', { method: 'POST', body: { ids: [...state.selected], action: 'favorite', value, group: state.group } }).catch((err) => ({ message: err.message }));
+        toast(res.message || (value ? '已收藏' : '已取消收藏'), 'ok');
+        await loadStats();
+        render();
+        break;
+      }
+      case 'batch-clear-update': {
+        try {
+          const res = await api('/dramas/batch', { method: 'POST', body: { ids: [...state.selected], action: 'clear_update' } });
+          toast(res.message || '已忽略更新', 'ok');
+          state.selected.clear();
+          await loadStats();
+          render();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'batch-clear':
+        state.selected.clear();
+        syncSelectionDOM();
+        break;
+      case 'detail-fav': {
+        const res = await api(`/dramas/${state.detail.id}/favorite`, { method: 'POST', body: {} });
+        state.detail.favorite = res.favorite ? 1 : 0;
+        renderDetailView();
+        toast(res.favorite ? '已收藏' : '已取消收藏', 'ok');
+        break;
+      }
+      case 'detail-download-all': openDownloadDialog([state.detail.id], 'all'); break;
+      case 'detail-download-new': openDownloadDialog([state.detail.id], 'new'); break;
+      case 'detail-download-selected': {
+        const eps = [...state.epSelected];
+        if (!eps.length) { toast('先选中要下载的分集', 'err'); break; }
+        openDownloadDialog([state.detail.id], 'eps', eps);
+        break;
+      }
+      case 'detail-watch': openPlayer(state.detail.id, state.epSelected.size ? Math.min(...state.epSelected) : 1); break;
+      case 'detail-scan': {
+        el.disabled = true;
+        try {
+          const res = await api(`/dramas/${state.detail.id}/scan`, { method: 'POST' });
+          state.detail = res.drama;
+          renderDetailView();
+          toast('详情已同步', 'ok');
+          loadStats();
+        } catch (err) { toast(err.message, 'err'); }
+        el.disabled = false;
+        break;
+      }
+      case 'detail-nfo': {
+        el.disabled = true;
+        try { const res = await api(`/dramas/${state.detail.id}/nfo`, { method: 'POST' }); toast(res.message, 'ok'); }
+        catch (err) { toast(err.message, 'err'); }
+        el.disabled = false;
+        break;
+      }
+      case 'detail-covers': {
+        try {
+          const res = await api('/covers/backfill', { method: 'POST', body: { drama_ids: [state.detail.id], group: state.group } });
+          toast(res.message || '开始补全集封面', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'batch-covers': {
+        const ids = [...state.selected];
+        if (!ids.length) { toast('先选择剧集', 'err'); break; }
+        try {
+          const res = await api('/covers/backfill', { method: 'POST', body: { drama_ids: ids, group: state.group } });
+          toast(res.message || '开始补全集封面', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'all-covers': {
+        if (!confirm('为所有已下载分集补全封面？')) break;
+        try {
+          const res = await api('/covers/backfill', { method: 'POST', body: { all: true, group: state.group } });
+          toast(res.message || '开始补全', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'detail-folder': {
+        try { const res = await api(`/dramas/${state.detail.id}/open-folder`, { method: 'POST' }); toast(res.message || '已打开目录', 'ok'); }
+        catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'detail-tag-add': openTagDialog([state.detail.id]); break;
+      case 'detail-tag-remove': {
+        await api(`/dramas/${state.detail.id}/tags`, { method: 'POST', body: { remove: [el.dataset.name] } });
+        state.detail.tags = (state.detail.tags || []).filter((t) => t.name !== el.dataset.name);
+        renderDetailView();
+        loadTags();
+        break;
+      }
+      case 'detail-plot': {
+        const plot = $('#detail-plot');
+        const clamped = plot.classList.toggle('clamped');
+        el.textContent = clamped ? '展开简介' : '收起简介';
+        break;
+      }
+      case 'nfo-rebuild': {
+        el.disabled = true;
+        const status = $('#nfo-rebuild-status');
+        if (status) status.textContent = '正在准备重建…';
+        try {
+          const res = await api(gurl('/nfo/rebuild'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '重建已开始', 'ok');
+          const poll = setInterval(async () => {
+            try {
+              const st = (await api(gurl('/nfo/rebuild'))).rebuild;
+              if (status) status.textContent = st.message || '';
+              if (st.state !== 'running') {
+                clearInterval(poll);
+                el.disabled = false;
+                toast(st.message || '重建完成', st.state === 'error' ? 'err' : 'ok');
+              }
+            } catch (_) { clearInterval(poll); el.disabled = false; }
+          }, 2000);
+        } catch (err) {
+          if (status) status.textContent = err.message;
+          toast(err.message, 'err');
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'local-sync': {
+        el.disabled = true;
+        const status = $('#local-sync-status');
+        if (status) status.textContent = '正在扫描本地是否还是旧标题…';
+        try {
+          const pending = await api(gurl('/local/sync/pending'));
+          if (!pending.count) {
+            if (status) status.textContent = '本地文件名都已经跟当前标题一致，无需同步';
+          } else {
+            const res = await api(gurl('/local/sync'), { method: 'POST', body: { group: state.group } });
+            toast(res.message || '同步已开始', 'ok');
+            const poll = setInterval(async () => {
+              try {
+                const st = (await api(gurl('/local/sync'))).local;
+                if (status) status.textContent = st.message || '';
+                if (st.state !== 'running') {
+                  clearInterval(poll);
+                  el.disabled = false;
+                  toast(st.message || '同步完成', st.state === 'error' ? 'err' : 'ok');
+                }
+              } catch (_) { clearInterval(poll); el.disabled = false; }
+            }, 2000);
+            break;
+          }
+          el.disabled = false;
+        } catch (err) {
+          if (status) status.textContent = err.message;
+          toast(err.message, 'err');
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'image-repair': {
+        el.disabled = true;
+        const status = $('#image-repair-status');
+        if (status) status.textContent = '正在扫描已下载条目缺哪些图…';
+        try {
+          const pending = await api(gurl('/images/repair/pending'));
+          if (!pending.count) {
+            if (status) status.textContent = '已下载条目的图片都齐了，无需补全';
+          } else {
+            const res = await api(gurl('/images/repair'), { method: 'POST', body: { group: state.group } });
+            toast(res.message || '补图已开始', 'ok');
+            const poll = setInterval(async () => {
+              try {
+                const st = (await api(gurl('/images/repair'))).images;
+                if (status) status.textContent = st.message || '';
+                if (st.state !== 'running') {
+                  clearInterval(poll);
+                  el.disabled = false;
+                  const errs = (st.errors || []).slice(0, 3).join('；');
+                  toast(st.message || '补全完成', st.state === 'error' || st.failed ? 'err' : 'ok');
+                  if (errs && status) status.textContent = `${st.message || ''}（${errs}）`;
+                }
+              } catch (_) { clearInterval(poll); el.disabled = false; }
+            }, 2000);
+            break;
+          }
+          el.disabled = false;
+        } catch (err) {
+          if (status) status.textContent = err.message;
+          toast(err.message, 'err');
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'open-subtitles': navigate('/subtitles'); break;
+      case 'sub-save': {
+        el.disabled = true;
+        try {
+          await api('/settings', { method: 'PUT', body: subtitlePayload() });
+          toast('字幕配置已保存', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'sub-test': {
+        el.disabled = true;
+        const out = $('#subtitle-test-result');
+        if (out) out.textContent = '保存配置并请求中…';
+        try {
+          await api('/settings', { method: 'PUT', body: subtitlePayload() });
+          const res = await api('/subtitles/test', { method: 'POST', body: {} });
+          if (res.ok) {
+            if (out) out.textContent = `可用 · 模型 ${res.model} · 返回：${res.sample}`;
+            toast('字幕大模型可用', 'ok');
+          } else {
+            if (out) {
+              out.textContent = `失败：${res.error || '未知原因'}`
+                + (res.url ? `｜实际请求 ${res.url}` : '')
+                + (res.model ? `｜模型 ${res.model}` : '')
+                + (res.key_set === false ? '｜Key 未填' : '');
+            }
+            toast('字幕大模型不可用', 'err');
+          }
+        } catch (err) {
+          if (out) out.textContent = `失败：${err.message}`;
+          toast(err.message, 'err');
+        } finally { el.disabled = false; }
+        break;
+      }
+      case 'subtitle-queue': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/subtitles/queue'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '已加入字幕队列', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'subtitle-retry': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/subtitles/retry'), { method: 'POST', body: {} });
+          toast(res.message || '已重新排队', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'subtitle-pause':
+      case 'subtitle-resume': {
+        try {
+          const action = el.dataset.action === 'subtitle-pause' ? 'pause' : 'resume';
+          const res = await api(gurl(`/subtitles/${action}`), { method: 'POST', body: {} });
+          toast(res.message || 'ok', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'subtitle-cancel': {
+        try {
+          await api(gurl(`/subtitles/${id}/cancel`), { method: 'POST', body: {} });
+          toast('已取消', 'ok');
+          loadSubtitleBoard();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'detail-subtitle': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/subtitles/queue'), {
+            method: 'POST', body: { drama_id: state.detail.id, force: false },
+          });
+          toast(res.message || '已加入字幕队列', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'translate-test': {
+        el.disabled = true;
+        const out = $('#translate-test-result');
+        if (out) out.textContent = '测试中…（最长约 20 秒）';
+        try {
+          const res = await api(gurl('/translate/test'), { method: 'POST', body: {} });
+          if (out) out.textContent = res.available ? `可用：${res.value}` : `不可用：${res.error || '未知原因'}`;
+          toast(res.available ? '翻译源可用' : '翻译源不可用', res.available ? 'ok' : 'err');
+        } catch (err) {
+          if (out) out.textContent = `失败：${err.message}`;
+          toast(err.message, 'err');
+        } finally { el.disabled = false; }
+        break;
+      }
+      case 'art-refresh': {
+        el.disabled = true;
+        const status = $('#art-refresh-status');
+        if (status) status.textContent = '正在准备刷新…';
+        try {
+          const res = await api(gurl('/art/refresh'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '刷新已开始', 'ok');
+          const poll = setInterval(async () => {
+            try {
+              const st = (await api(gurl('/art/refresh'))).art;
+              if (status) status.textContent = st.message || '';
+              if (st.state !== 'running') {
+                clearInterval(poll);
+                el.disabled = false;
+                toast(st.message || '刷新完成', st.state === 'error' ? 'err' : 'ok');
+              }
+            } catch (_) { clearInterval(poll); el.disabled = false; }
+          }, 2000);
+        } catch (err) {
+          if (status) status.textContent = err.message;
+          toast(err.message, 'err');
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'translate-all': {
+        el.disabled = true;
+        try {
+          const res = await api(gurl('/translate'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '翻译任务已开始', 'ok');
+          if ((res.translate || {}).total) { state.lastTranslateState = 'running'; watchTranslateJob(); }
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'view-logs': {
+        try {
+          const res = await api('/logs/tail?lines=300');
+          const rows = res.lines || [];
+          const modal = openModal(`
+            ${modalHead('运行日志')}
+            <div class="mbody">
+              <div class="help" style="margin-bottom:8px">${h(res.path || '')} · 最近 ${rows.length} 行</div>
+              <pre id="log-tail" style="max-height:60vh;overflow:auto;background:rgba(0,0,0,.28);border:1px solid var(--line);border-radius:8px;padding:10px;margin:0;font-size:12px;line-height:1.65;white-space:pre-wrap;word-break:break-all">${h(rows.join('\n') || '（还没有日志）')}</pre>
+            </div>
+            <div class="mfoot">
+              <button class="btn ghost" data-close>关闭</button>
+              <button class="btn" id="log-refresh">刷新</button>
+            </div>`);
+          const load = async () => {
+            try {
+              const fresh = await api('/logs/tail?lines=300');
+              modal.q('#log-tail').textContent = (fresh.lines || []).join('\n') || '（还没有日志）';
+            } catch (err) { toast(err.message, 'err'); }
+          };
+          modal.q('#log-refresh').addEventListener('click', load);
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'translate-drama': {
+        const dramaId = state.route.name === 'drama' ? state.detail.id : id;
+        el.disabled = true;
+        try {
+          const res = await api(`/dramas/${dramaId}/translate`, { method: 'POST' });
+          if (res.drama && state.route.name === 'drama' && state.detail && state.detail.id === dramaId) {
+            state.detail = res.drama;
+            renderDetailView();
+          }
+          toast(res.message || (res.title_zh ? `译名：${res.title_zh}` : '该标题无需翻译'), 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        finally { el.disabled = false; }
+        break;
+      }
+      case 'ep-select-missing':
+        state.epSelected.clear();
+        (state.detail.episodes || []).forEach((ep) => { if (ep.state !== 'done') state.epSelected.add(ep.ep); });
+        updateEpSelection();
+        break;
+      case 'ep-select-all':
+        state.epSelected = new Set((state.detail.episodes || []).map((ep) => ep.ep));
+        updateEpSelection();
+        break;
+      case 'ep-clear':
+        state.epSelected.clear();
+        updateEpSelection();
+        break;
+      case 'update-download': openDownloadDialog([id], 'new'); break;
+      case 'update-ignore':
+        await api(`/dramas/${id}/clear-update`, { method: 'POST' });
+        toast('已忽略该更新', 'ok');
+        renderUpdatesView();
+        loadStats();
+        break;
+      case 'update-all': {
+        const ids = $$('[data-action="update-download"]').map((b) => Number(b.dataset.id));
+        if (ids.length) openDownloadDialog(ids, 'new');
+        break;
+      }
+      case 'sub-download': openDownloadDialog([id], 'new'); break;
+      case 'sub-download-all': {
+        try {
+          const res = await api(gurl('/subscriptions/download'), { method: 'POST', body: { group: state.group } });
+          toast(res.message || '已加入队列', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'sub-unsubscribe': {
+        if (!confirm('取消订阅？不会删除已下载文件。')) break;
+        try {
+          await api(`/subscriptions/${id}`, { method: 'DELETE' });
+          toast('已取消订阅', 'ok');
+          renderSubscriptionsView();
+          loadStats();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'sched-new': openScheduleModal(); break;
+      case 'sched-edit': {
+        const schedule = state.schedules.find((s) => Number(s.id) === id);
+        if (schedule) openScheduleModal(schedule);
+        break;
+      }
+      case 'sched-toggle': {
+        const schedule = state.schedules.find((s) => Number(s.id) === id);
+        if (!schedule) break;
+        try {
+          await api(`/schedules/${id}`, { method: 'PUT', body: {
+            name: schedule.name, time: schedule.time, weekdays: schedule.weekdays,
+            modules: schedule.modules, details: !!schedule.details, enabled: !schedule.enabled,
+          } });
+          renderSchedulesView();
+          toast(schedule.enabled ? '已暂停' : '已启用', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'mark-full': {
+        if (!confirm('把当前所有模块标记为「已全量」？之后定时任务只扫最新 1 页。')) break;
+        try {
+          const res = await api('/scan-marks/full', { method: 'POST', body: {} });
+          toast(`已标记 ${res.marked.length} 个模块`, 'ok');
+          renderSchedulesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'sched-run': {
+        try {
+          const res = await api(`/schedules/${id}/run`, { method: 'POST' });
+          toast(res.message || '已开始执行', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'sched-delete': {
+        if (!confirm('删除这个定时任务？')) break;
+        try {
+          await api(`/schedules/${id}`, { method: 'DELETE' });
+          toast('定时任务已删除', 'ok');
+          renderSchedulesView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'task-cancel':
+        try { await api(`/tasks/${id}/cancel`, { method: 'POST' }); toast('已请求取消', 'ok'); refreshActivity(); }
+        catch (err) { toast(err.message, 'err'); }
+        break;
+      case 'retry-all-failed': {
+        try {
+          const res = await api(gurl('/tasks/retry-failed'), { method: 'POST' });
+          toast(res.message || '已重新入队', 'ok');
+          await renderDownloadsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'clear-failed': {
+        if (!confirm('清理所有失败任务记录？分集状态会保留，可重新下载。')) break;
+        try {
+          await api('/tasks/clear', { method: 'POST', body: { states: ['failed'], group: state.group } });
+          toast('已清理失败记录', 'ok');
+          await renderDownloadsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'task-error': {
+        const task = (state.tasks || []).find((t) => Number(t.id) === Number(el.dataset.id));
+        if (!task) break;
+        openModal(`
+          ${modalHead('下载失败')}
+          <div class="mbody">
+            <div class="task-error-title">${h(task.drama_title || '')} · 第 ${task.ep} 集</div>
+            <pre class="task-error-box">${h(task.error || '未知错误')}</pre>
+          </div>
+          <div class="mfoot"><button class="btn pri" data-close>关闭</button></div>
+        `);
+        break;
+      }
+      case 'task-retry': {
+        const dramaId = Number(el.dataset.drama);
+        const ep = Number(el.dataset.ep);
+        try {
+          await api(`/dramas/${dramaId}/download`, { method: 'POST', body: { scope: 'eps', eps: [ep], quality: state.quality, force: true } });
+          toast('已重新加入队列', 'ok');
+          refreshActivity();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'queue-toggle': {
+        const paused = !!((state.activity && state.activity.summary) || {}).paused;
+        try {
+          const res = await api(paused ? '/downloads/resume' : '/downloads/pause', { method: 'POST' });
+          toast(res.message || (paused ? '已继续队列' : '已暂停队列'), 'ok');
+          await refreshActivity();
+          await renderDownloadsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'tasks-clear':
+        await api('/tasks/clear', { method: 'POST', body: { group: state.group } });
+        toast('已清理任务记录', 'ok');
+        renderDownloadsView();
+        break;
+      case 'exclude-tag': {
+        const input = $('#exclude-tag-input');
+        const name = String(el.dataset.name || (input ? input.value : '') || '').trim();
+        if (!name) { toast('请输入要排除的标签', 'err'); break; }
+        try {
+          const res = await api('/excluded-tags', { method: 'POST', body: { name } });
+          state.excludedTags = res.excluded || [];
+          if (state.tag === name) state.tag = '';
+          if (state.siteTag === name) state.siteTag = '';
+          await loadStats();
+          await loadTags();
+          toast(res.message || '已排除标签', 'ok');
+          renderTagsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'restore-tag': {
+        const name = String(el.dataset.name || '').trim();
+        if (!name) break;
+        try {
+          const res = await api(`/excluded-tags?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
+          state.excludedTags = res.excluded || [];
+          await loadStats();
+          await loadTags();
+          toast(res.message || '已恢复标签', 'ok');
+          renderTagsView();
+        } catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'tag-create': {
+        const name = $('#new-tag-name').value.trim();
+        const color = $('#new-tag-color').value;
+        if (!name) { toast('请输入标签名', 'err'); break; }
+        try { await api(gurl('/tags'), { method: 'POST', body: { name, color, group: state.group } }); toast('标签已创建', 'ok'); renderTagsView(); }
+        catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'tag-delete':
+        if (!confirm('删除这个标签？不会删除剧集文件。')) break;
+        await api(gurl(`/tags/${id}`), { method: 'DELETE' });
+        renderTagsView();
+        break;
+      case 'settings-save': {
+        const payload = {};
+        $$('[data-setting]').forEach((input) => { payload[input.dataset.setting] = input.value; });
+        $$('[data-switch]').forEach((btn) => { payload[btn.dataset.switch] = btn.classList.contains('on') ? '1' : '0'; });
+        try { await api(gurl('/settings'), { method: 'PUT', body: payload }); toast('设置已保存', 'ok'); loadStats(); }
+        catch (err) { toast(err.message, 'err'); }
+        break;
+      }
+      case 'check-path': {
+        const input = $('#setting-root');
+        const message = $('#path-check');
+        if (!input) break;
+        try {
+          const res = await api('/settings/check-path', { method: 'POST', body: { path: input.value.trim() } });
+          if (message) message.innerHTML = `目录可用：<code>${h(res.path)}</code> · 剩余 ${fmtBytes(res.free || 0)}`;
+          toast('目录可用', 'ok');
+        } catch (err) {
+          if (message) message.textContent = err.message;
+          toast(err.message, 'err');
+        }
+        break;
+      }
+      case 'browse-path':
+        openFolderPicker();
+        break;
+      case 'site-check': {
+        el.disabled = true;
+        const source = el.dataset.source || 'huangguo';
+        const result = $('#site-check-result');
+        const phResult = $('#ph-check-result');
+        if (result) result.textContent = '正在连接站点…';
+        if (phResult) { phResult.textContent = '正在连接站点…'; phResult.className = 'site-check'; }
+        try {
+          const res = await api(gurl(`/site-check?source=${encodeURIComponent(source)}`));
+          const message = res.message || `站点连接正常 · ${res.latency_ms}ms`;
+          if (result) result.textContent = message;
+          if (phResult) { phResult.textContent = message; phResult.className = 'site-check ok'; }
+          toast(res.message || '站点连接正常', 'ok');
+        } catch (err) {
+          const message = err.message;
+          if (result) result.textContent = message;
+          if (phResult) { phResult.textContent = message; phResult.className = 'site-check err'; }
+          toast(message, 'err');
+        } finally {
+          el.disabled = false;
+        }
+        break;
+      }
+      default: break;
+    }
+  }
+
+  // ------------------------------------------------------------------- events
+  document.addEventListener('click', async (event) => {
+    const actionEl = event.target.closest('[data-action]');
+    if (actionEl) {
+      event.preventDefault();
+      event.stopPropagation();
+      try { await handleAction(actionEl); } catch (err) { toast(err.message, 'err'); }
+      return;
+    }
+    const switchEl = event.target.closest('[data-switch]');
+    if (switchEl) { switchEl.classList.toggle('on'); return; }
+    const card = event.target.closest('.card[data-id]');
+    if (card) { navigate(`/drama/${card.dataset.id}`); return; }
+    const epTile = event.target.closest('.ep[data-ep]');
+    if (epTile && state.route.name === 'drama') {
+      const ep = Number(epTile.dataset.ep);
+      if (state.epSelected.has(ep)) state.epSelected.delete(ep); else state.epSelected.add(ep);
+      updateEpSelection();
+    }
+  });
+
+  document.addEventListener('dblclick', (event) => {
+    const epTile = event.target.closest('.ep[data-ep]');
+    if (epTile && state.route.name === 'drama' && state.detail) openPlayer(state.detail.id, Number(epTile.dataset.ep));
+  });
+
+  document.addEventListener('change', (event) => {
+    if (event.target.id === 'sort-filter') {
+      state.sort = event.target.value; state.page = 1; loadLibrary();
+    } else if (event.target.id === 'actor-filter') {
+      state.actor = event.target.value; state.page = 1;
+      state.selected.clear(); state.filteredIds = []; updateBatchBar();
+      loadLibrary();
+    } else if (event.target.id === 'detail-quality') {
+      state.quality = event.target.value;
+      localStorage.setItem('hg_quality', state.quality);
+    } else if (event.target.matches('[data-sub-quality], [data-sub-auto]')) {
+      const row = event.target.closest('.sub-row');
+      if (!row || row.classList.contains('creator-card')) return;
+      const id = Number(event.target.dataset.id);
+      const quality = row.querySelector('[data-sub-quality]').value;
+      const auto = row.querySelector('[data-sub-auto]').checked;
+      api('/subscriptions/auto', { method: 'POST', body: { drama_id: id, quality, auto_download: auto } })
+        .then(() => {
+          const item = state.subscriptions.find((i) => i.id === id);
+          if (item) { item.sub_quality = quality; item.sub_auto = auto; }
+          toast('订阅设置已保存', 'ok');
+        })
+        .catch((err) => toast(err.message, 'err'));
+    } else if (event.target.matches('[data-creator-quality], [data-creator-auto]')) {
+      const row = event.target.closest('.creator-card');
+      if (!row) return;
+      const id = Number(event.target.dataset.id);
+      const quality = row.querySelector('[data-creator-quality]').value;
+      const auto = row.querySelector('[data-creator-auto]').checked;
+      api(gurl(`/creator-subs/${id}`), { method: 'PUT', body: { quality, auto_download: auto } })
+        .then(() => {
+          const item = state.creators.find((i) => Number(i.id) === id);
+          if (item) { item.quality = quality; item.auto_download = auto; }
+          toast('演员订阅设置已保存', 'ok');
+        })
+        .catch((err) => toast(err.message, 'err'));
+    }
+  });
+
+  const debouncedSearch = debounce(() => {
+    state.q = $('#search-input').value.trim();
+    $('#search-wrap').classList.toggle('has', !!state.q);
+    applyFilters();
+  }, 320);
+
+  $('#search-input').addEventListener('input', debouncedSearch);
+  $('#search-input').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      state.q = event.target.value.trim();
+      $('#search-wrap').classList.toggle('has', !!state.q);
+      applyFilters();
+    }
+  });
+  $('#search-clear').addEventListener('click', () => {
+    $('#search-input').value = '';
+    state.q = '';
+    $('#search-wrap').classList.remove('has');
+    applyFilters();
+  });
+  $('#failure-close').addEventListener('click', () => {
+    state.failureDismissed = true;
+    $('#failure-banner').classList.add('hidden');
+  });
+  $('#tag-search').addEventListener('input', (event) => {
+    state.tagSearch = event.target.value;
+    renderTagList();
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && modalStack.length) { modalStack[modalStack.length - 1](); return; }
+    if (event.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {
+      event.preventDefault();
+      $('#search-input').focus();
+    }
+  });
+
+  $('#btn-scan').addEventListener('click', openScanModal);
+  $('#btn-filter').addEventListener('click', openFilterModal);
+  $('#btn-open-root').addEventListener('click', async () => {
+    try { const res = await api(gurl('/open-root'), { method: 'POST' }); toast(res.message || '已打开目录', 'ok'); }
+    catch (err) { toast(err.message, 'err'); }
+  });
+  $('#scan-cancel').addEventListener('click', async () => {
+    try { await api('/scan/cancel', { method: 'POST' }); toast('正在停止…', 'ok'); } catch (err) { toast(err.message, 'err'); }
+  });
+
+  function closeMobileSidebar() {
+    $('#sidebar').classList.remove('open');
+    $('#side-backdrop').classList.remove('show');
+  }
+  $('#mobile-menu').addEventListener('click', () => {
+    $('#sidebar').classList.toggle('open');
+    $('#side-backdrop').classList.toggle('show');
+  });
+  $('#side-backdrop').addEventListener('click', closeMobileSidebar);
+
+  window.addEventListener('hashchange', () => {
+    state.route = parseHash();
+    if (state.route.name === 'module') {
+      const mod = MODULES.find((m) => m.key === state.route.module);
+      if (mod) setGroup(mod.group);
+      state.module = state.route.module;
+    }
+    if (state.route.name === 'library') state.module = 'all';
+    state.selected.clear();
+    updateBatchBar();
+    closeMobileSidebar();
+    render();
+  });
+
+  // -------------------------------------------------------------------- boot
+  let renderToken = 0;
+
+  async function render(opts = {}) {
+    updateDocumentTitle();
+    updateHeader();
+    const r = state.route;
+    if (r.name === 'hub') {
+      renderSidebar();
+      await renderHubView();
+    } else if (r.name === 'library' || r.name === 'module') {
+      if (r.name === 'module') {
+        const mod = MODULES.find((m) => m.key === r.module);
+        if (mod) setGroup(mod.group);
+        state.module = r.module;
+      }
+      await loadStats();
+      await loadLibrary();
+    } else if (r.name === 'drama') {
+      await loadDetail(r.id);
+    } else if (r.name === 'updates') {
+      await renderUpdatesView();
+    } else if (r.name === 'downloads') {
+      await renderDownloadsView();
+    } else if (r.name === 'subtitles') {
+      await renderSubtitlesView();
+    } else if (r.name === 'tags') {
+      await renderTagsView();
+    } else if (r.name === 'subscriptions') {
+      await renderSubscriptionsView();
+    } else if (r.name === 'creators') {
+      await renderCreatorsView();
+    } else if (r.name === 'duplicates') {
+      await renderDuplicatesView();
+    } else if (r.name === 'schedules') {
+      await renderSchedulesView();
+    } else if (r.name === 'scans') {
+      await renderScansView();
+    } else if (r.name === 'settings') {
+      await renderSettingsView();
+    }
+    updateSidebarCounts();
+    // 后台扫描/下载结束后的自动刷新不跳回顶部，避免用户正在浏览时被“闪一下”
+    if (!opts.keepScroll) window.scrollTo({ top: 0 });
+  }
+
+  async function boot() {
+    await loadModules();
+    // 支持 ?group=film 直接进入某个分区，也方便分享链接。
+    const urlGroup = new URLSearchParams(location.search).get('group');
+    if (urlGroup && GROUPS.some((g) => g.key === urlGroup)) setGroup(urlGroup);
+    state.route = parseHash();
+    if (state.route.name === 'module') {
+      const mod = MODULES.find((m) => m.key === state.route.module);
+      if (mod) setGroup(mod.group);
+      state.module = state.route.module;
+    }
+    await Promise.all([loadStats(), loadTags(), loadHealth()]);
+    renderSidebar();
+    await render();
+    refreshActivity();
+    pollLoop();
+  }
+
+  // 轮询节奏：有任务时 1.5s，空闲时 4s；页面在后台或上一轮没回来就跳过，减少无谓刷屏
+  let pollBusy = false;
+  async function pollLoop() {
+    if (!pollBusy) {
+      pollBusy = true;
+      try {
+        if (!document.hidden) await refreshActivity();
+      } catch (_) {
+      } finally {
+        pollBusy = false;
+      }
+    }
+    const activity = state.activity || {};
+    const tasks = activity.summary || {};
+    const busy = !!(tasks.downloading || tasks.queued)
+      || ((activity.scan || {}).state === 'running')
+      || ((activity.covers || {}).state === 'running')
+      || ((activity.translate || {}).state === 'running');
+    setTimeout(pollLoop, busy ? 1500 : 4000);
+  }
+
+  boot();
+})();
